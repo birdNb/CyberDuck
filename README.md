@@ -33,6 +33,7 @@
 | `motor/` | 电机总线 `ht_can.py`、姿态、轮驱 `wheel_run/`、`setup_can0.sh` |
 | `locomotion/` | 50 Hz 运控、ONNX 策略引擎、手柄 |
 | `Camera/` | CSI 采集、MJPEG 推流、人脸跟随 `FaceLocate/` |
+| `web/` | 浏览器控制端：摄像头画面 + 喇叭 / 灯环 / 激光 |
 | `IMU/` | LSM6DSV16X（当前为 GPIO 软件 I2C6） |
 | `TOF/` | VL53L5CX 8×8 测距 |
 | `speaker/` | 鸭叫合成与 ALSA 播放 |
@@ -66,6 +67,21 @@ python3 stream_camera.py      # HTTP MJPEG，默认 8088
 ```
 
 依赖 Qualcomm `libcamera` + GStreamer `libcamerasrc`（CAM3）。
+
+### Web 控制端（推荐）
+
+驾驶舱界面（参考 XGO Duck Cockpit）。板子上 `80` / `8080` / `38080` 已被 Aid/nginx/文件管理占用，控制端默认 **8090**：
+
+```bash
+cd web
+./start.sh
+# 浏览器打开：http://<板子IP>:8090/
+# 例如：http://192.168.98.238:8090/
+```
+
+只打开裸 IP（如 `http://192.168.x.x/`）会进 Aid 文件管理，不是驾驶舱。
+
+页面可开关摄像头、保存照片、播放鸭叫、切换灯效、开关激光。灯环与激光需要 GPIO 权限（建议配置免密 sudo）。无观看约 30 秒后摄像头自动关闭。
 
 ### IMU / TOF
 

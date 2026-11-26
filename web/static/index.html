@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#080f14">
+<meta name="mobile-web-app-capable" content="yes">
+<title>CyberDuck 驾驶舱</title>
+<link rel="stylesheet" href="/static/mobile.css">
+<link rel="stylesheet" href="/static/mobile-tof.css">
+<style>
+  /* microDuckPro：竖屏也露出底部外设坞；灯效/激光入口 */
+  body.compact-cockpit .audio-dock {display:block !important; grid-area:robot; justify-self:stretch; margin-top:6px}
+  body.compact-cockpit .bottom {
+    grid-template:"actions actions" "robot robot" / 1fr 1fr;
+  }
+  body.compact-cockpit .motion-sticks {display:none}
+  .rotate-hint {
+    margin:0 0 8px; padding:8px 10px; border:1px solid #a5d9cb40; border-radius:10px;
+    background:#0a171ddb; color:#d7eae6; font-size:12px; text-align:center;
+  }
+  .peri-row {display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; pointer-events:auto}
+  .peri-row button {min-height:40px; font-size:12px}
+  .peri-row button[aria-pressed=true], .peri-row button.active {
+    border-color:var(--mint); color:var(--mint); background:#1a3b33;
+  }
+  #ledMenu {
+    display:none; margin-top:8px; padding:10px; border:1px solid #a5d9cb40; border-radius:12px;
+    background:#0a171df0; pointer-events:auto;
+  }
+  #ledMenu.open {display:block}
+  #ledMenu .effects {display:flex; flex-wrap:wrap; gap:6px}
+  #ledMenu .effects button {min-height:36px; font-size:11px; padding:6px 8px}
+  .url-tip {
+    position:absolute; z-index:9; left:50%; top:max(8px, env(safe-area-inset-top));
+    transform:translateX(-50%); max-width:92%; padding:8px 12px; border-radius:10px;
+    background:#17352ef5; border:1px solid #9be6bf55; color:#dffff4; font-size:12px; text-align:center;
+  }
+  .url-tip code {color:var(--mint)}
+</style>
+</head>
+<body class="compact-cockpit" data-hud="all">
+<main id="cockpit">
+  <img id="feed" alt="摄像头实时画面" hidden>
+  <div class="shade"></div>
+  <div class="reticle" aria-hidden="true" hidden><i></i><i></i><i></i><i></i></div>
+
+  <header class="hud top">
+    <div class="brand" aria-label="CyberDuck 驾驶舱">
+      <span class="duck-mark">D<span>↗</span></span>
+      <span>
+        <span class="brand-name">DUCK</span>
+        <small><span class="brand-caption">驾驶舱</span><span class="app-version">v web</span></small>
+      </span>
+    </div>
+    <div class="status-row">
+      <span id="link" class="chip"><i></i>正在连接</span>
+      <span id="videoStats" class="chip optional">摄像头已关闭</span>
+      <span id="periChip" class="chip">外设就绪</span>
+    </div>
+    <div class="top-actions">
+      <button id="full" class="fullscreen-button" type="button" aria-pressed="false"><span aria-hidden="true">⛶</span><span id="fullLabel">全屏</span></button>
+      <button id="settings" class="icon-button" type="button" aria-label="打开设置">⚙</button>
+    </div>
+    <div class="device-controls">
+      <div class="control-group camera-controls" data-state="ready" role="group" aria-label="摄像头">
+        <button id="startCamera" class="camera-on" type="button">开启摄像头</button>
+        <button id="stopCamera" type="button" disabled>关闭摄像头</button>
+      </div>
+      <div id="deviceOptions">
+        <div class="control-group light-controls" role="group" aria-label="激光灯">
+          <button id="lightOn" type="button">打开激光</button>
+          <button id="lightOff" type="button" disabled>关闭激光</button>
+          <span id="lightState" class="control-state" role="status">激光：关闭</span>
+        </div>
+        <div class="control-group view-tools" role="group" aria-label="画面工具">
+          <button id="fit" type="button" aria-pressed="false">填满画面</button>
+          <button id="snapshot" type="button" disabled>保存照片</button>
+          <button id="ledToggle" type="button">灯环</button>
+        </div>
+      </div>
+      <button id="clean" type="button">隐藏控件</button>
+      <button id="openDepth" class="compact-only tof-shortcut" type="button"><span>ToF</span><strong id="tofCompact">—</strong></button>
+    </div>
+  </header>
+
+  <div id="welcome" class="welcome">
+    <p id="cameraPlaceholder">摄像头已关闭 · 请访问 <strong id="hintUrl"></strong></p>
+  </div>
+
+  <aside class="tof-layer" aria-label="ToF 实时测距">
+    <section id="tofPanel" class="tof-panel" data-state="unavailable">
+      <div class="tof-header">
+        <div class="tof-heading">
+          <span class="tof-eyebrow">DEPTH FIELD <span>8×8</span></span>
+          <h2>ToF 实时测距</h2>
+        </div>
+        <span id="tofStatus" class="tof-status" role="status">未接入</span>
+        <button id="tofToggle" type="button" aria-expanded="true">收起</button>
+      </div>
+      <div id="tofBody" class="tof-body">
+        <div class="tof-map-wrap">
+          <div id="tofGrid" class="tof-grid" role="img" aria-label="8×8 深度热力图"></div>
+          <span class="tof-scan" aria-hidden="true"></span>
+          <i class="tof-crosshair" aria-hidden="true"></i>
+        </div>
+        <div class="tof-metrics">
+          <div class="tof-center"><span>中心距离</span><div><strong id="tofCenter">—</strong><small id="tofCenterUnit">cm</small></div></div>
+          <div class="tof-nearest"><span>最近距离</span><div><strong id="tofNearest">—</strong><small id="tofNearestUnit">cm</small></div></div>
+          <div id="tofValid" class="tof-valid">0 / 64</div>
+        </div>
+        <div class="tof-legend"><span>近</span><i aria-hidden="true"></i><span>远 · 2 m+</span></div>
+        <p id="tofMessage" class="tof-message" role="status">ToF 与 IMU 共用软件 I2C，网页端暂未接入实时流。</p>
+        <div class="tof-footer"><span id="tofTiming">—</span><span id="tofFrame"># —</span></div>
+      </div>
+    </section>
+  </aside>
+
+  <button id="restoreHud" type="button" hidden>显示控件</button>
+
+  <div class="hud bottom">
+    <div class="motion-toolbar" style="pointer-events:auto;width:100%">
+      <p class="rotate-hint">外设控制区 · 摄像头画面铺满背景</p>
+      <div class="peri-row" id="duckCalls">
+        <button type="button" data-duck-sound="greet">打招呼</button>
+        <button type="button" data-duck-sound="inquire">疑问</button>
+        <button type="button" data-duck-sound="alarm">警觉</button>
+        <button type="button" data-duck-sound="peck">啄叫</button>
+        <button type="button" data-duck-sound="chirp">轻鸣</button>
+        <button type="button" data-duck-sound="coo">低鸣</button>
+        <button type="button" data-duck-sound="wheee">兴奋</button>
+      </div>
+      <div id="ledMenu">
+        <div class="setting-row" style="display:flex;justify-content:space-between;margin-bottom:8px">
+          <span>灯环亮度</span><output id="ledBrightLabel">64</output>
+        </div>
+        <input id="ledBright" type="range" min="1" max="255" value="64" style="width:100%;accent-color:var(--mint)">
+        <div class="effects" id="ledEffects" style="margin-top:8px"></div>
+        <div class="peri-row">
+          <button type="button" id="ledOff">熄灭</button>
+          <button type="button" id="ledQuit" class="stop">停止灯环进程</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="flight-state">
+      <span class="eyebrow">机器状态</span>
+      <strong id="robotMode">外设控制</strong>
+      <span id="telemetry">摄像头 / 喇叭 / 灯环 / 激光</span>
+      <div class="flight-actions">
+        <button id="laserQuick" class="stop" type="button">激光关</button>
+        <button id="ledQuick" class="roller-switch" type="button">灯环</button>
+      </div>
+    </div>
+
+    <div class="audio-dock">
+      <div id="intercom" class="intercom" role="group" aria-label="扬声器">
+        <div class="intercom-actions">
+          <button id="speakerTest" class="talk-button speaker-test" type="button">
+            <span class="button-icon" aria-hidden="true">♪</span><b>测试扬声器</b>
+          </button>
+          <button id="speakerVolume" class="talk-button secondary" type="button">
+            <b>音量</b><span id="speakerVolumeValue">100%</span>
+          </button>
+          <button id="spkStop" class="talk-button secondary" type="button" disabled>
+            <span class="button-icon" aria-hidden="true">■</span><b>停止</b>
+          </button>
+        </div>
+        <div class="voice-line"><span id="voiceState" role="status"></span></div>
+      </div>
+    </div>
+  </div>
+
+  <div id="notice" class="toast" role="status" hidden></div>
+</main>
+
+<dialog id="config">
+  <div class="dialog-head">
+    <div><span class="eyebrow">CyberDuck</span><h2>设置</h2></div>
+    <button id="closeConfig" class="icon-button" type="button" aria-label="关闭">×</button>
+  </div>
+  <div class="quick-panel">
+    <section>
+      <h3>访问地址</h3>
+      <p>不要只打开板子 IP 根路径（那是 Aid 文件管理）。请带端口打开控制端：</p>
+      <p><code id="configUrl" style="color:var(--mint)"></code></p>
+    </section>
+    <section>
+      <h3>扬声器</h3>
+      <div class="setting-row"><label for="volume">小鸭音量</label><output id="volumeLabel" for="volume">100%</output></div>
+      <input id="volume" type="range" min="0" max="100" value="100">
+      <p class="muted">拖动后自动下发到板子。</p>
+    </section>
+    <section>
+      <h3>画面</h3>
+      <p class="muted">默认预览 1280×960 @ 15fps，可在启动参数里调整。</p>
+    </section>
+  </div>
+</dialog>
+
+<script src="/static/cockpit.js"></script>
+</body>
+</html>
