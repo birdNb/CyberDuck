@@ -9,3 +9,5 @@ CyberDuck_V1
 __pycache__/
 *.pyc
 .DS_Store
+laser/laser_sine_pwm
+fan_sine_pwm

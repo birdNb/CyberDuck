@@ -38,6 +38,7 @@
 | `speaker/` | 鸭叫合成与 ALSA 播放 |
 | `BT/` | BLE GATT、配网、遥测 |
 | `LED_Ring/` / `touch/` | 灯环、触摸 GPIO |
+| `laser/` | 激光灯软 PWM（GPIO_106，原风扇脚） |
 | `architecture_slides/` | 电路 / 软件 / 控制架构位图 |
 
 ---
