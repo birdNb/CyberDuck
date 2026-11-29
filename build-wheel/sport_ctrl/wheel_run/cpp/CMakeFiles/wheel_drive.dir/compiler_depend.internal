@@ -1485,8 +1485,10 @@ sport_ctrl/wheel_run/cpp/CMakeFiles/wheel_drive.dir/src/plant.cpp.o
  /usr/include/features-time64.h
  /usr/include/features.h
  /usr/include/linux/close_range.h
+ /usr/include/linux/const.h
  /usr/include/linux/errno.h
  /usr/include/linux/falloc.h
+ /usr/include/linux/gpio.h
  /usr/include/linux/input-event-codes.h
  /usr/include/linux/input.h
  /usr/include/linux/ioctl.h

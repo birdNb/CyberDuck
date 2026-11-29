@@ -116,6 +116,7 @@ def main() -> int:
     gyro = (0.0, 0.0, 0.0)
     imu_ok = False
     prev = time.monotonic()
+    led_x_at = 0.0
 
     raw = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     deadline = time.monotonic() + 15.0
@@ -248,7 +249,10 @@ def main() -> int:
                 print(f"音量 {volume.percent():.0f}%", flush=True)
             if pad.button_x and not bogus:
                 pad.button_x = False
-                print(f"灯效：{led.cycle()}", flush=True)
+                # 北通 X 会在 js2/js3 各报一次，再连按会瞬间切到白光过热；加冷却。
+                if now - led_x_at >= 0.45:
+                    led_x_at = now
+                    print(f"灯效：{led.cycle()}", flush=True)
             led.drain()
 
             with head_lock:

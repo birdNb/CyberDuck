@@ -1479,8 +1479,10 @@ sport_ctrl/wheel_run/cpp/CMakeFiles/wheel_drive.dir/src/plant.cpp.o: /home/aidlu
   /usr/include/features-time64.h \
   /usr/include/features.h \
   /usr/include/linux/close_range.h \
+  /usr/include/linux/const.h \
   /usr/include/linux/errno.h \
   /usr/include/linux/falloc.h \
+  /usr/include/linux/gpio.h \
   /usr/include/linux/input-event-codes.h \
   /usr/include/linux/input.h \
   /usr/include/linux/ioctl.h \
@@ -1847,6 +1849,8 @@ sport_ctrl/wheel_run/cpp/CMakeFiles/wheel_drive.dir/src/roll.cpp.o: /home/aidlux
 
 /usr/include/linux/input.h:
 
+/usr/include/linux/gpio.h:
+
 /usr/include/c++/13/memory:
 
 /usr/include/c++/13/csignal:
@@ -2026,6 +2030,8 @@ sport_ctrl/wheel_run/cpp/CMakeFiles/wheel_drive.dir/src/roll.cpp.o: /home/aidlux
 /usr/include/aarch64-linux-gnu/c++/13/bits/atomic_word.h:
 
 /usr/include/aarch64-linux-gnu/bits/types/struct_tm.h:
+
+/usr/include/linux/const.h:
 
 /usr/include/aarch64-linux-gnu/bits/types/struct_statx_timestamp.h:
 

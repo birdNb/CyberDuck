@@ -103,12 +103,20 @@ IMU/cpp/CMakeFiles/imu_lsm6.dir/__/i2c_gpio.c.o: /home/aidlux/cyberDuck/IMU/i2c_
 IMU/cpp/CMakeFiles/imu_lsm6.dir/src/lsm6.cpp.o: /home/aidlux/cyberDuck/IMU/cpp/src/lsm6.cpp \
   /home/aidlux/cyberDuck/IMU/i2c_gpio.h \
   /home/aidlux/cyberDuck/IMU/cpp/include/imu/lsm6.hpp \
+  /usr/include/aarch64-linux-gnu/asm/bitsperlong.h \
+  /usr/include/aarch64-linux-gnu/asm/ioctl.h \
+  /usr/include/aarch64-linux-gnu/asm/ioctls.h \
+  /usr/include/aarch64-linux-gnu/asm/posix_types.h \
+  /usr/include/aarch64-linux-gnu/asm/types.h \
   /usr/include/aarch64-linux-gnu/bits/atomic_wide_counter.h \
   /usr/include/aarch64-linux-gnu/bits/byteswap.h \
   /usr/include/aarch64-linux-gnu/bits/confname.h \
   /usr/include/aarch64-linux-gnu/bits/endian.h \
   /usr/include/aarch64-linux-gnu/bits/endianness.h \
   /usr/include/aarch64-linux-gnu/bits/environments.h \
+  /usr/include/aarch64-linux-gnu/bits/fcntl-linux.h \
+  /usr/include/aarch64-linux-gnu/bits/fcntl.h \
+  /usr/include/aarch64-linux-gnu/bits/fcntl2.h \
   /usr/include/aarch64-linux-gnu/bits/floatn-common.h \
   /usr/include/aarch64-linux-gnu/bits/floatn.h \
   /usr/include/aarch64-linux-gnu/bits/flt-eval-method.h \
@@ -116,6 +124,8 @@ IMU/cpp/CMakeFiles/imu_lsm6.dir/src/lsm6.cpp.o: /home/aidlux/cyberDuck/IMU/cpp/s
   /usr/include/aarch64-linux-gnu/bits/fp-logb.h \
   /usr/include/aarch64-linux-gnu/bits/getopt_core.h \
   /usr/include/aarch64-linux-gnu/bits/getopt_posix.h \
+  /usr/include/aarch64-linux-gnu/bits/ioctl-types.h \
+  /usr/include/aarch64-linux-gnu/bits/ioctls.h \
   /usr/include/aarch64-linux-gnu/bits/iscanonical.h \
   /usr/include/aarch64-linux-gnu/bits/libc-header-start.h \
   /usr/include/aarch64-linux-gnu/bits/libm-simd-decl-stubs.h \
@@ -130,14 +140,18 @@ IMU/cpp/CMakeFiles/imu_lsm6.dir/src/lsm6.cpp.o: /home/aidlux/cyberDuck/IMU/cpp/s
   /usr/include/aarch64-linux-gnu/bits/select-decl.h \
   /usr/include/aarch64-linux-gnu/bits/select.h \
   /usr/include/aarch64-linux-gnu/bits/select2.h \
+  /usr/include/aarch64-linux-gnu/bits/stat.h \
   /usr/include/aarch64-linux-gnu/bits/stdint-intn.h \
   /usr/include/aarch64-linux-gnu/bits/stdint-least.h \
   /usr/include/aarch64-linux-gnu/bits/stdint-uintn.h \
   /usr/include/aarch64-linux-gnu/bits/stdlib-bsearch.h \
   /usr/include/aarch64-linux-gnu/bits/stdlib-float.h \
   /usr/include/aarch64-linux-gnu/bits/stdlib.h \
+  /usr/include/aarch64-linux-gnu/bits/string_fortified.h \
+  /usr/include/aarch64-linux-gnu/bits/strings_fortified.h \
   /usr/include/aarch64-linux-gnu/bits/struct_mutex.h \
   /usr/include/aarch64-linux-gnu/bits/struct_rwlock.h \
+  /usr/include/aarch64-linux-gnu/bits/struct_stat.h \
   /usr/include/aarch64-linux-gnu/bits/thread-shared-types.h \
   /usr/include/aarch64-linux-gnu/bits/time.h \
   /usr/include/aarch64-linux-gnu/bits/time64.h \
@@ -150,6 +164,7 @@ IMU/cpp/CMakeFiles/imu_lsm6.dir/src/lsm6.cpp.o: /home/aidlux/cyberDuck/IMU/cpp/s
   /usr/include/aarch64-linux-gnu/bits/types/clockid_t.h \
   /usr/include/aarch64-linux-gnu/bits/types/locale_t.h \
   /usr/include/aarch64-linux-gnu/bits/types/sigset_t.h \
+  /usr/include/aarch64-linux-gnu/bits/types/struct_iovec.h \
   /usr/include/aarch64-linux-gnu/bits/types/struct_itimerspec.h \
   /usr/include/aarch64-linux-gnu/bits/types/struct_timespec.h \
   /usr/include/aarch64-linux-gnu/bits/types/struct_timeval.h \
@@ -171,9 +186,17 @@ IMU/cpp/CMakeFiles/imu_lsm6.dir/src/lsm6.cpp.o: /home/aidlux/cyberDuck/IMU/cpp/s
   /usr/include/aarch64-linux-gnu/gnu/stubs-lp64.h \
   /usr/include/aarch64-linux-gnu/gnu/stubs.h \
   /usr/include/aarch64-linux-gnu/sys/cdefs.h \
+  /usr/include/aarch64-linux-gnu/sys/ioctl.h \
   /usr/include/aarch64-linux-gnu/sys/select.h \
+  /usr/include/aarch64-linux-gnu/sys/ttydefaults.h \
   /usr/include/aarch64-linux-gnu/sys/types.h \
   /usr/include/alloca.h \
+  /usr/include/asm-generic/bitsperlong.h \
+  /usr/include/asm-generic/int-ll64.h \
+  /usr/include/asm-generic/ioctl.h \
+  /usr/include/asm-generic/ioctls.h \
+  /usr/include/asm-generic/posix_types.h \
+  /usr/include/asm-generic/types.h \
   /usr/include/c++/13/bit \
   /usr/include/c++/13/bits/chrono.h \
   /usr/include/c++/13/bits/concept_check.h \
@@ -196,6 +219,7 @@ IMU/cpp/CMakeFiles/imu_lsm6.dir/src/lsm6.cpp.o: /home/aidlux/cyberDuck/IMU/cpp/s
   /usr/include/c++/13/chrono \
   /usr/include/c++/13/cmath \
   /usr/include/c++/13/cstdint \
+  /usr/include/c++/13/cstring \
   /usr/include/c++/13/ctime \
   /usr/include/c++/13/debug/assertions.h \
   /usr/include/c++/13/debug/debug.h \
@@ -218,13 +242,23 @@ IMU/cpp/CMakeFiles/imu_lsm6.dir/src/lsm6.cpp.o: /home/aidlux/cyberDuck/IMU/cpp/s
   /usr/include/c++/13/tr1/special_function_util.h \
   /usr/include/c++/13/type_traits \
   /usr/include/endian.h \
+  /usr/include/fcntl.h \
   /usr/include/features-time64.h \
   /usr/include/features.h \
   /usr/include/linux/close_range.h \
+  /usr/include/linux/falloc.h \
+  /usr/include/linux/i2c-dev.h \
+  /usr/include/linux/i2c.h \
+  /usr/include/linux/ioctl.h \
+  /usr/include/linux/posix_types.h \
+  /usr/include/linux/stddef.h \
+  /usr/include/linux/types.h \
   /usr/include/math.h \
   /usr/include/stdc-predef.h \
   /usr/include/stdint.h \
   /usr/include/stdlib.h \
+  /usr/include/string.h \
+  /usr/include/strings.h \
   /usr/include/time.h \
   /usr/include/unistd.h \
   /usr/lib/gcc/aarch64-linux-gnu/13/include/stddef.h \
@@ -234,6 +268,8 @@ IMU/cpp/CMakeFiles/imu_lsm6.dir/src/lsm6.cpp.o: /home/aidlux/cyberDuck/IMU/cpp/s
 /usr/include/time.h:
 
 /usr/include/stdlib.h:
+
+/usr/include/linux/i2c-dev.h:
 
 /usr/include/endian.h:
 
@@ -320,6 +356,8 @@ IMU/cpp/CMakeFiles/imu_lsm6.dir/src/lsm6.cpp.o: /home/aidlux/cyberDuck/IMU/cpp/s
 /usr/include/aarch64-linux-gnu/bits/floatn-common.h:
 
 /usr/include/aarch64-linux-gnu/bits/types/__fpos_t.h:
+
+/usr/include/linux/i2c.h:
 
 /usr/include/aarch64-linux-gnu/bits/types/struct_FILE.h:
 
@@ -434,6 +472,8 @@ IMU/cpp/CMakeFiles/imu_lsm6.dir/src/lsm6.cpp.o: /home/aidlux/cyberDuck/IMU/cpp/s
 /usr/include/c++/13/debug/assertions.h:
 
 /usr/include/aarch64-linux-gnu/asm/ioctls.h:
+
+/usr/include/c++/13/cstring:
 
 /usr/include/aarch64-linux-gnu/bits/strings_fortified.h:
 

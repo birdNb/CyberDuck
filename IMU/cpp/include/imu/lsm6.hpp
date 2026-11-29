@@ -23,6 +23,8 @@ public:
 
 private:
     bool opened_ = false;
+    bool bitbang_ = false;
+    int hw_fd_ = -1;
     int addr_ = 0x6B;
     float mount_[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
     bool grav_init_ = false;
@@ -30,6 +32,9 @@ private:
     double last_read_s_ = -1;
     bool write_reg(int reg, int val);
     bool read_regs(int reg, uint8_t* out, int n);
+    bool open_hw();
+    bool open_bitbang();
+    bool configure();
 };
 
 }  // namespace imu

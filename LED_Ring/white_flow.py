@@ -268,14 +268,14 @@ def effect_torque(_n: int, count: int, brightness: int, _tail: int, _st: Sparkle
     return buf
 
 
-def effect_white_full(_n: int, count: int, _brightness: int, _tail: int, _st: SparkleState) -> bytearray:
-    """整圈 100% 白光，不吃 --brightness。"""
-    return solid_white(count, 255)
+def effect_white_full(_n: int, count: int, brightness: int, _tail: int, _st: SparkleState) -> bytearray:
+    """整圈白光。必须吃 brightness，避免误切到 255 常亮把灯珠烤坏。"""
+    return solid_white(count, max(1, min(128, brightness)))
 
 
-def effect_white_half(_n: int, count: int, _brightness: int, _tail: int, _st: SparkleState) -> bytearray:
-    """整圈 50% 白光。"""
-    return solid_white(count, 128)
+def effect_white_half(_n: int, count: int, brightness: int, _tail: int, _st: SparkleState) -> bytearray:
+    """整圈半亮白光。"""
+    return solid_white(count, max(1, min(64, brightness)))
 
 
 def effect_duck(n: int, count: int, brightness: int, _tail: int, _st: SparkleState) -> bytearray:

@@ -115,10 +115,13 @@ class RobotBench:
         self.led_proc = None
         self.led_fifo = None
         self.led_fifo_fd = None
+        self.led_shared = False  # True = 挂到轮行 /tmp/cyberduck-led.fifo，不自建进程
         self.led_effect = "off"
         self.led_error = ""
-        self.led_brightness = 64
+        self.led_brightness = 48
         self._led_lock = threading.Lock()
+        self._shared_led_fifo = Path(tempfile.gettempdir()) / "cyberduck-led.fifo"
+        self._led_bright_cap = 128
 
         self.laser_proc = None
         self.laser_on = False
@@ -288,11 +291,90 @@ class RobotBench:
             with self.lock:
                 self.led_error = str(exc)
 
+    def _wheel_drive_running(self) -> bool:
+        try:
+            listed = subprocess.run(
+                ["pgrep", "-f", "wheel_run/cpp/wheel_drive|build-wheel/.*/wheel_drive"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return bool(listed.stdout.strip())
+
+    def _wheel_led_alive(self) -> bool:
+        """轮行 show_bridge 已占用 PIN_22 时，复用它的 fifo，避免再抢 GPIO。"""
+        try:
+            listed = subprocess.run(
+                ["pgrep", "-f", "/LED_Ring/white_flow.py"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        if not listed.stdout.strip():
+            return False
+        return self._shared_led_fifo.exists()
+
+    def _wait_shared_led(self, timeout_s: float = 8.0) -> bool:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            if self._wheel_led_alive():
+                return True
+            if not self._wheel_drive_running():
+                return False
+            time.sleep(0.2)
+        return self._wheel_led_alive()
+
+    def _attach_shared_led(self) -> None:
+        self._close_led_fd()
+        deadline = time.monotonic() + 1.5
+        last_err = ""
+        while time.monotonic() < deadline:
+            try:
+                self.led_fifo_fd = os.open(
+                    str(self._shared_led_fifo), os.O_WRONLY | os.O_NONBLOCK
+                )
+                self.led_fifo = self._shared_led_fifo
+                self.led_shared = True
+                self.led_proc = None
+                self.led_error = ""
+                # 挂上后先熄灭，避免上次调试留下的白光常亮继续烤灯珠
+                try:
+                    os.write(self.led_fifo_fd, b"b 48\noff\n")
+                except OSError:
+                    pass
+                self.led_effect = "off"
+                self.led_brightness = 48
+                return
+            except OSError as exc:
+                last_err = str(exc)
+                time.sleep(0.05)
+        raise ValueError(last_err or "轮行灯环管道打不开")
+
     def _ensure_led(self):
         with self._led_lock:
+            if self.led_shared and self.led_fifo_fd is not None:
+                return
             if self.led_proc and self.led_proc.poll() is None and self.led_fifo_fd is not None:
                 return
             self._close_led_fd()
+            self.led_shared = False
+
+            # 轮行在跑时必须等它的灯环，禁止自己再占 GPIO_57
+            if self._wheel_drive_running():
+                if not self._wait_shared_led():
+                    raise ValueError("轮行已启动但灯环管道未就绪")
+                self._attach_shared_led()
+                return
+            if self._wheel_led_alive():
+                self._attach_shared_led()
+                return
+
             self._ensure_tlmm()
             fifo = Path(tempfile.gettempdir()) / f"microduck-led-{os.getpid()}.fifo"
             if fifo.exists():
@@ -342,6 +424,16 @@ class RobotBench:
                         detail = Path(err_path).read_text(errors="replace")[-300:].strip()
                     except OSError:
                         detail = ""
+                    # GPIO 被轮行抢走时，改挂共享 fifo
+                    if self._wheel_led_alive():
+                        try:
+                            self.led_proc.send_signal(signal.SIGTERM)
+                        except OSError:
+                            pass
+                        self.led_proc = None
+                        fifo.unlink(missing_ok=True)
+                        self._attach_shared_led()
+                        return
                     raise ValueError(detail or "灯环进程退出（检查 sudo / GPIO）")
                 try:
                     fd = os.open(str(fifo), os.O_WRONLY | os.O_NONBLOCK)
@@ -377,20 +469,24 @@ class RobotBench:
         if brightness is not None:
             if isinstance(brightness, bool) or not isinstance(brightness, int) or not 1 <= brightness <= 255:
                 raise ValueError("亮度必须是 1～255 的整数")
-            self.led_brightness = brightness
+            self.led_brightness = min(brightness, self._led_bright_cap)
+        # 白光强制限幅，避免网页一点就满功率常亮
+        if effect in ("white", "white50"):
+            self.led_brightness = min(self.led_brightness, 64 if effect == "white" else 48)
         self._ensure_led()
         with self._led_lock:
             try:
                 self._led_write(f"bright {self.led_brightness}\n{effect}\n")
             except OSError:
-                # 管道断了就重启一次再写
+                # 管道断了就重挂/重启再写；共享模式下不要杀轮行的 white_flow
                 self._close_led_fd()
-                if self.led_proc and self.led_proc.poll() is None:
+                if not self.led_shared and self.led_proc and self.led_proc.poll() is None:
                     try:
                         self.led_proc.send_signal(signal.SIGTERM)
                     except OSError:
                         pass
-                self.led_proc = None
+                    self.led_proc = None
+                self.led_shared = False
                 self._ensure_led()
                 self._led_write(f"bright {self.led_brightness}\n{effect}\n")
             self.led_effect = effect
@@ -399,15 +495,20 @@ class RobotBench:
     def led_stop(self):
         with self._led_lock:
             proc, fifo = self.led_proc, self.led_fifo
+            shared = self.led_shared
             self.led_proc = None
             self.led_fifo = None
+            self.led_shared = False
             self.led_effect = "off"
             try:
                 if self.led_fifo_fd is not None:
-                    os.write(self.led_fifo_fd, b"off\nquit\n")
+                    # 共享轮行灯环时只熄灭，不要 quit 把轮行的进程杀掉
+                    os.write(self.led_fifo_fd, b"off\n" if shared else b"off\nquit\n")
             except OSError:
                 pass
             self._close_led_fd()
+        if shared:
+            return
         if proc and proc.poll() is None:
             try:
                 os.killpg(proc.pid, signal.SIGTERM)
@@ -546,7 +647,10 @@ class RobotBench:
         with self.lock:
             cam_running = self.camera_running
             ready = self.jpeg is not None
-            led_alive = bool(self.led_proc and self.led_proc.poll() is None)
+            led_alive = bool(
+                (self.led_shared and self.led_fifo_fd is not None)
+                or (self.led_proc and self.led_proc.poll() is None)
+            )
             return {
                 "camera": {
                     "running": cam_running,

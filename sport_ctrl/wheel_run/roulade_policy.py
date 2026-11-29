@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""前左翻滚策略。权重来自 sport_ctrl/policies/cyberduck_v2_roulade_forward_left。
+"""向前翻滚策略。权重来自 sport_ctrl/policies/cyberduck_v2_roulade_straight_2249。
 
 观测 48 维：gyro3 + gravity3 + joint_pos12 + joint_vel14 + last_action14 + phase2。
 动作 14 维：12 路位置 + 2 路踝速度（策略踝速不写电机；翻滚时手柄轮行仍可用）。
-按 A 进入，再按 A 或满 EPISODE_S 退出。
+实机主路径在 C++（LT+上）；本模块给 show_bridge 头部跟随用。
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from pathlib import Path
 
 import numpy as np
 
-POLICY_DIR = Path(__file__).resolve().parents[1] / "policies" / "cyberduck_v2_roulade_forward_left"
+POLICY_DIR = Path(__file__).resolve().parents[1] / "policies" / "cyberduck_v2_roulade_straight_2249"
 PRIMARY_PT = POLICY_DIR / "model.pt"
 TORQUE_NM = 2.0
 NORM_EPS = 1e-2

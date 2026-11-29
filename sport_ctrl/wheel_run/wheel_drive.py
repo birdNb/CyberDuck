@@ -598,16 +598,15 @@ class LedRing:
     """
 
     ORDER = (
-        ("torque", "力矩亮度"),
+        ("comet", "彗星"),
         ("breathe-fast", "快闪呼吸"),
-        ("off", "熄灭"),
         ("flow", "流水灯"),
+        ("duck", "鸭黄心跳"),
         ("ironman", "钢铁侠"),
         ("breathe", "呼吸灯"),
-        ("white", "100%白光"),
-        ("white50", "50%白光"),
-        ("duck", "鸭黄心跳"),
-        ("comet", "彗星"),
+        ("torque", "力矩亮度"),
+        ("off", "熄灭"),
+        # 不再轮询 white：旧版 100% 常亮极易过热；要测白光用网页并限亮度。
     )
 
     def __init__(self) -> None:
@@ -700,9 +699,11 @@ class LedRing:
             print(f"灯环命令管道没建起来：{exc}")
             return
         # 命令走 fifo。sudo 默认 use_pty 时，写给子进程的 stdin 到不了灯环。
+        # 默认彗星：力矩模式在静止时只有约 5% 亮度，看起来像「没灯效」。
         cmd = [
             "/usr/bin/python3", "-u", str(script),
-            "--remote", "--fifo", str(self.fifo), "--effect", "torque",
+            "--remote", "--fifo", str(self.fifo), "--effect", "comet",
+            "--brightness", "48",
             "--no-sudo", "--chip", "4", "--line", "57",
         ]
         if os.geteuid() != 0:
@@ -742,10 +743,11 @@ class LedRing:
                 except OSError as exc:
                     print(f"灯环命令管道打不开：{exc}")
                 self.index = next(
-                    i for i, (key, _label) in enumerate(self.ORDER) if key == "torque"
+                    i for i, (key, _label) in enumerate(self.ORDER) if key == "comet"
                 )
                 self.label = self.ORDER[self.index][1]
-                print("灯环已接通，当前力矩亮度，最低 5%。手柄 X 下一档是快闪呼吸。")
+                self._bright = 48
+                print("灯环已接通，当前彗星（亮度 48）。手柄 X 切换灯效。")
                 return
             if line:
                 print(line)
@@ -774,9 +776,12 @@ class LedRing:
         try:
             if key == "torque":
                 self._bright = -1
+            elif key == "off":
+                os.write(self.fifo_fd, b"b 1\n")
+                self._bright = 1
             else:
-                os.write(self.fifo_fd, b"b 64\n")
-                self._bright = 64
+                os.write(self.fifo_fd, b"b 48\n")
+                self._bright = 48
             os.write(self.fifo_fd, (key + "\n").encode())
         except OSError:
             return f"{label}（灯环写失败）"

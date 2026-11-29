@@ -10,6 +10,8 @@ User=root
 Group=root
 WorkingDirectory=/home/aidlux/cyberDuck/motor
 Environment=PYTHONUNBUFFERED=1
+# 北通 A2P3A 左手下方指键 M1 → js 按钮号；按住开激光，松开关。可用环境变量覆盖。
+Environment=WHEEL_LASER_BTN=15
 ExecStart=/home/aidlux/cyberDuck/sport_ctrl/wheel_run/wheel-drive-boot.sh
 Restart=on-failure
 RestartSec=3

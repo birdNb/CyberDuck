@@ -12,12 +12,14 @@
 #include "wheel/config.hpp"
 #include "wheel/math.hpp"
 
+#include <linux/gpio.h>
 #include <linux/joystick.h>
 
 #include <pthread.h>
 #include <sched.h>
 #include <poll.h>
 #include <spawn.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -26,6 +28,7 @@
 #include <time.h>
 
 #include <csignal>
+#include <cstdlib>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -93,10 +96,92 @@ struct PadSnap {
     bool xbox = false;
     bool y_held = false;
     bool lb_held = false;
+    bool m1_held = false;  // 北通左手下方指键 M1：按住开激光
     uint32_t edge_b = 0;
     uint32_t edge_y = 0;
     char path[64]{};
 };
+
+// 激光 GPIO_106（原风扇脚）。默认灭，按住 M1 才拉高。
+struct LaserGpio {
+    int chip = -1;
+    int line = -1;
+    bool on = false;
+    bool ok = false;
+
+    bool open_line(const char* chip_path = "/dev/gpiochip4", unsigned offset = 106) {
+        close_line();
+        // 释放内核 gpio-fan，避免占脚
+        int unbind = ::open("/sys/bus/platform/drivers/gpio-fan/unbind", O_WRONLY | O_CLOEXEC);
+        if (unbind >= 0) {
+            (void)::write(unbind, "soc@0:gpio-fan", 14);
+            ::close(unbind);
+        }
+        chip = ::open(chip_path, O_RDONLY | O_CLOEXEC);
+        if (chip < 0) {
+            std::fprintf(stderr, "激光：打开 %s 失败: %s\n", chip_path, std::strerror(errno));
+            return false;
+        }
+        gpiohandle_request req{};
+        req.lineoffsets[0] = static_cast<int>(offset);
+        req.flags = GPIOHANDLE_REQUEST_OUTPUT;
+        req.default_values[0] = 0;
+        req.lines = 1;
+        std::snprintf(req.consumer_label, sizeof(req.consumer_label), "cyberduck-laser");
+        if (::ioctl(chip, GPIO_GET_LINEHANDLE_IOCTL, &req) < 0) {
+            std::fprintf(stderr, "激光：申请 GPIO_%u 失败: %s\n", offset, std::strerror(errno));
+            ::close(chip);
+            chip = -1;
+            return false;
+        }
+        line = req.fd;
+        ::close(chip);
+        chip = -1;
+        ok = true;
+        on = false;
+        std::printf("激光：GPIO_%u 已就绪，默认关闭；按住手柄 M1 开启。\n", offset);
+        return true;
+    }
+
+    void set(bool enable) {
+        if (!ok || line < 0 || enable == on) return;
+        gpiohandle_data data{};
+        data.values[0] = enable ? 1 : 0;
+        if (::ioctl(line, GPIOHANDLE_SET_LINE_VALUES_IOCTL, &data) < 0) {
+            std::fprintf(stderr, "激光：设置失败: %s\n", std::strerror(errno));
+            return;
+        }
+        on = enable;
+    }
+
+    void close_line() {
+        if (line >= 0) {
+            gpiohandle_data data{};
+            data.values[0] = 0;
+            (void)::ioctl(line, GPIOHANDLE_SET_LINE_VALUES_IOCTL, &data);
+            ::close(line);
+            line = -1;
+        }
+        if (chip >= 0) {
+            ::close(chip);
+            chip = -1;
+        }
+        ok = false;
+        on = false;
+    }
+
+    ~LaserGpio() { close_line(); }
+};
+
+int laser_btn_index() {
+    // 北通 A2P3A：js 按钮 15 对应多余键（KEY_YELLOW），实机为左手下方指键 M1。
+    const char* env = std::getenv("WHEEL_LASER_BTN");
+    if (env && *env) {
+        int v = std::atoi(env);
+        if (v >= 0 && v < 16) return v;
+    }
+    return 15;
+}
 
 struct ImuSnap {
     float gyro[3]{};
@@ -209,6 +294,10 @@ struct State {
     std::atomic<int> fifo_imu{0};
     std::atomic<int> fifo_pad{0};
     std::atomic<int> fifo_wd{0};
+
+    LaserGpio laser;
+    int laser_btn = 15;
+    std::atomic<uint8_t> laser_want{0};
 };
 
 uint64_t mono_ns() {
@@ -425,6 +514,8 @@ void* pad_thread(void* arg) {
     timespec next{};
     clock_gettime(CLOCK_MONOTONIC, &next);
     add_ns(next, 4000000);
+    const int laser_btn = s->laser_btn;
+    bool last_m1 = false;
     auto publish = [&](bool connected) {
         float fwd = connected ? axis[1] : 0.f;
         float turn = connected ? axis[0] : 0.f;
@@ -432,6 +523,7 @@ void* pad_thread(void* arg) {
         float height = connected ? -axis[3] : 0.f;
         bool lt = connected && (buttons[6] || (seen[5] && axis[5] > 0.3f));
         bool bogus = connected && sticks_bogus(fwd, turn, spin);
+        bool m1 = connected && laser_btn >= 0 && laser_btn < 16 && buttons[laser_btn];
         PadSnap snap;
         std::memcpy(snap.axis, axis, sizeof(axis));
         snap.connected = connected;
@@ -439,6 +531,7 @@ void* pad_thread(void* arg) {
         snap.bogus = bogus;
         snap.y_held = connected && buttons[xbox ? 3 : 4];
         snap.lb_held = connected && buttons[xbox ? 4 : 6];
+        snap.m1_held = m1;
         snap.edge_b = edge_b;
         snap.edge_y = edge_y;
         std::snprintf(snap.path, sizeof(snap.path), "%s", path);
@@ -446,6 +539,8 @@ void* pad_thread(void* arg) {
             snap.fwd = snap.turn = snap.spin = snap.height = 0;
             snap.gear = 0;
             snap.lt = false;
+            snap.m1_held = false;
+            m1 = false;
         } else {
             snap.fwd = fwd;
             snap.turn = turn;
@@ -457,6 +552,12 @@ void* pad_thread(void* arg) {
         {
             Lock lk(s->mu_pad);
             s->pad = snap;
+        }
+        s->laser_want.store(m1 ? 1 : 0);
+        s->laser.set(m1);
+        if (m1 != last_m1) {
+            last_m1 = m1;
+            std::printf("%s\n", m1 ? "M1：激光开" : "M1：激光关");
         }
         uint32_t ph = s->phase.load();
         bool live = ph == PhDrive || ph == PhSlew || ph == PhSettle;
@@ -1655,7 +1756,7 @@ void tick_roll(State* s) {
     }
     if (goal.say_ready) {
         if (s->roll.csv_mode()) std::printf("初始姿态到位，开始 CSV 慢放。\n");
-        else std::printf("初始姿态到位，开始 hard150/2997 翻滚推理。日志 logs/policy_roll_*.csv。\n");
+        else std::printf("初始姿态到位，开始 straight/2249 翻滚推理。日志 logs/policy_roll_*.csv。\n");
     }
     if (goal.say_stop) std::printf("LT+上：退出向前翻滚。\n");
     if (goal.say_done) {
@@ -1765,6 +1866,10 @@ int run(const Args& args) {
     std::printf("CAN 线程独占总线。主线程只切换状态和写日志。\n");
     std::printf("RB 头部张望、嘴、灯环、音量、起身和翻滚走伴随程序，关节角仍由这条 CAN 线程发出。\n");
 
+    s->laser_btn = laser_btn_index();
+    s->laser.open_line();
+    std::printf("激光键：北通 M1 = js 按钮 %d（按住开启，松开关闭；WHEEL_LASER_BTN 可改）。\n", s->laser_btn);
+
     pthread_t th_pad{};
     pthread_t th_imu{};
     pthread_t th_body{};
@@ -1817,7 +1922,7 @@ int run(const Args& args) {
     if (!args.no_balance) {
         s->imu = std::make_unique<imu::Lsm6>();
         if (!s->imu->open()) {
-            std::printf("IMU 没打开，自平衡不可用。\n");
+            std::printf("IMU 没打开（/dev/i2c-2 @ 0x6B），自平衡/翻滚不可用。可断电重插后再试。\n");
             s->imu.reset();
         } else {
             std::printf("IMU 已打开。自平衡默认关，驾驶中短按 Y 切换。\n");
@@ -1828,8 +1933,8 @@ int run(const Args& args) {
     } else {
         std::printf("起身策略没载入（%s）。\n", s->getup.reason().c_str());
     }
-    if (s->roll.load("/home/aidlux/cyberDuck/sport_ctrl/policies/cyberduck_v2_roulade_hard150_2997/actor_2997.bin")) {
-        std::printf("向前翻滚 hard150/2997 已载入。符号对齐 check_joint_signs。按住 LT+上：先到仿真默认姿态，再推理 5 秒。力矩 2 N·m，速度 150 RPM。\n");
+    if (s->roll.load("/home/aidlux/cyberDuck/sport_ctrl/policies/cyberduck_v2_roulade_straight_2249/actor_2249.bin")) {
+        std::printf("向前翻滚 straight/2249 已载入。符号对齐 check_joint_signs。按住 LT+上：先到仿真默认姿态，再推理 5 秒。力矩 2 N·m，速度 150 RPM。\n");
     } else {
         std::printf("向前翻滚没载入（%s）。\n", s->roll.reason().c_str());
     }
@@ -1928,7 +2033,7 @@ int run(const Args& args) {
         }
         std::printf("已站稳。前 %.0f 秒轮速为 0。左摇杆前进和转弯，右摇杆左右自转、上下升降。\n", kSpeedArmS);
         std::printf("RB 开关头部张望。右扳机张嘴并鸭叫。X 切灯。十字键上下调音量，左右侧倾。LB 起身，LT+上向前翻滚。短按 Y 切换平衡。\n");
-        std::printf("默认半速，按住 LT 全速。十字键左右侧倾。短按 Y 开关自平衡。B 卸力。Ctrl+C 退出。\n");
+        std::printf("默认半速，按住 LT 全速。十字键左右侧倾。短按 Y 开关自平衡。B 卸力。按住 M1 开激光，松开即关。Ctrl+C 退出。\n");
         next_print = mono_s();
         next_log = mono_s();
         return true;
@@ -2113,6 +2218,8 @@ int run(const Args& args) {
     if (up_can) pthread_join(th_can, nullptr);
     if (up_wd) pthread_join(th_wd, nullptr);
     if (up_show) pthread_join(th_show, nullptr);
+    s->laser.set(false);
+    s->laser.close_line();
     can_log_close();
     std::printf("已退出。\n");
     return 0;

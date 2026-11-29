@@ -4,13 +4,20 @@ extern "C" {
 #include "i2c_gpio.h"
 }
 
+#include <fcntl.h>
+#include <linux/i2c-dev.h>
+#include <linux/i2c.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
 #include <chrono>
 #include <cmath>
 #include <cstdint>
-#include <unistd.h>
+#include <cstring>
 
 namespace imu {
 namespace {
+constexpr const char* kHwBuses[] = {"/dev/i2c-2", "/dev/i2c-1", "/dev/i2c-0"};
 constexpr int kChip = 4;
 constexpr int kSda = 24;
 constexpr int kScl = 25;
@@ -48,17 +55,60 @@ int16_t s16(uint8_t lo, uint8_t hi) {
 
 bool Lsm6::write_reg(int reg, int val) {
     uint8_t w[2] = {static_cast<uint8_t>(reg), static_cast<uint8_t>(val)};
+    if (hw_fd_ >= 0) {
+        if (::ioctl(hw_fd_, I2C_SLAVE, addr_) < 0) return false;
+        return ::write(hw_fd_, w, 2) == 2;
+    }
     return i2c_gpio_xfer(static_cast<uint8_t>(addr_), w, 2, nullptr, 0) == 0;
 }
 
 bool Lsm6::read_regs(int reg, uint8_t* out, int n) {
+    if (hw_fd_ >= 0) {
+        uint8_t w = static_cast<uint8_t>(reg);
+        struct i2c_msg msgs[2];
+        std::memset(msgs, 0, sizeof(msgs));
+        msgs[0].addr = static_cast<__u16>(addr_);
+        msgs[0].flags = 0;
+        msgs[0].len = 1;
+        msgs[0].buf = &w;
+        msgs[1].addr = static_cast<__u16>(addr_);
+        msgs[1].flags = I2C_M_RD;
+        msgs[1].len = static_cast<__u16>(n);
+        msgs[1].buf = out;
+        struct i2c_rdwr_ioctl_data pkt = {msgs, 2};
+        return ::ioctl(hw_fd_, I2C_RDWR, &pkt) >= 0;
+    }
     uint8_t w = static_cast<uint8_t>(reg);
     return i2c_gpio_xfer(static_cast<uint8_t>(addr_), &w, 1, out, n) == 0;
 }
 
-bool Lsm6::open() {
+bool Lsm6::open_hw() {
+    for (const char* path : kHwBuses) {
+        int fd = ::open(path, O_RDWR | O_CLOEXEC);
+        if (fd < 0) continue;
+        hw_fd_ = fd;
+        bitbang_ = false;
+        uint8_t who = 0;
+        bool found = false;
+        for (int addr = 0x6B; addr >= 0x6A; --addr) {
+            addr_ = addr;
+            if (read_regs(kWho, &who, 1) && who == kWhoVal) {
+                found = true;
+                break;
+            }
+        }
+        if (found) return true;
+        ::close(fd);
+        hw_fd_ = -1;
+    }
+    return false;
+}
+
+bool Lsm6::open_bitbang() {
+    // 板子上 I2C6（GPIO24/25）通常已挂到硬件控制器；bitbang 仅作兜底。
     if (i2c_gpio_open(kChip, kSda, kScl, 0) != 0) return false;
-    opened_ = true;
+    bitbang_ = true;
+    hw_fd_ = -1;
     uint8_t who = 0;
     bool found = false;
     for (int addr = 0x6B; addr >= 0x6A; --addr) {
@@ -69,26 +119,53 @@ bool Lsm6::open() {
         }
     }
     if (!found) {
-        close();
+        i2c_gpio_close();
+        bitbang_ = false;
         return false;
     }
-    write_reg(0x12, 1);
+    return true;
+}
+
+bool Lsm6::configure() {
+    if (!write_reg(0x12, 1)) return false;
     usleep(10000);
-    write_reg(0x12, 1 << 7);
+    if (!write_reg(0x12, 1 << 7)) return false;
     usleep(20000);
-    write_reg(0x12, (1 << 6) | (1 << 2));
-    write_reg(0x18, 0x02);
-    write_reg(0x10, (0x03 << 4) | 0x07);
-    write_reg(0x11, (0x03 << 4) | 0x07);
-    write_reg(0x15, 0x04 | 0x01);
-    write_reg(0x17, 0x02);
+    if (!write_reg(0x12, (1 << 6) | (1 << 2))) return false;
+    if (!write_reg(0x18, 0x02)) return false;
+    if (!write_reg(0x10, (0x03 << 4) | 0x07)) return false;
+    if (!write_reg(0x11, (0x03 << 4) | 0x07)) return false;
+    if (!write_reg(0x15, 0x04 | 0x01)) return false;
+    if (!write_reg(0x17, 0x02)) return false;
     usleep(20000);
     return true;
 }
 
+bool Lsm6::open() {
+    close();
+    // 实机 LSM6 在 /dev/i2c-2（QUP I2C0 / GPIO0·1）@ 0x6B。
+    // 禁止再 fallback 到 GPIO24/25 bitbang：会改 TLMM mux，把硬件 I2C 引脚打坏。
+    if (!open_hw()) return false;
+    if (!configure()) {
+        close();
+        return false;
+    }
+    opened_ = true;
+    return true;
+}
+
 void Lsm6::close() {
-    if (opened_) i2c_gpio_close();
+    if (bitbang_) {
+        i2c_gpio_close();
+        bitbang_ = false;
+    }
+    if (hw_fd_ >= 0) {
+        ::close(hw_fd_);
+        hw_fd_ = -1;
+    }
     opened_ = false;
+    grav_init_ = false;
+    last_read_s_ = -1;
 }
 
 void Lsm6::set_mount(const float R[9]) {
