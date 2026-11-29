@@ -315,6 +315,33 @@ def effect_comet(n: int, count: int, brightness: int, _tail: int, _st: SparkleSt
     return buf
 
 
+# 剩余电量 0~100，由 fifo `soc N` 写入；battery 灯效按比例点亮。
+_battery_soc = 0.0
+
+
+def effect_battery(n: int, count: int, brightness: int, _tail: int, _st: SparkleState) -> bytearray:
+    """剩余电量：按 soc% 从一端点亮。高绿、中黄、低红；低于 15% 闪烁。"""
+    global _battery_soc
+    buf = bytearray(count * 3)
+    pct = max(0.0, min(100.0, float(_battery_soc)))
+    lit = int(round(count * pct / 100.0))
+    if pct > 0.5 and lit < 1:
+        lit = 1
+    v = scale_v(min(160, max(24, brightness)))
+    if pct < 15.0 and (n // 18) % 2 == 1:
+        return buf
+    if pct >= 50.0:
+        hue, sat = 0.33, 0.95  # 绿
+    elif pct >= 20.0:
+        hue, sat = 0.12, 1.0   # 黄橙
+    else:
+        hue, sat = 0.0, 1.0    # 红
+    pixel = hsv_to_grb(hue, sat, v)
+    for i in range(min(lit, count)):
+        put_grb(buf, i, pixel)
+    return buf
+
+
 def effect_sparkle(n: int, count: int, brightness: int, _tail: int, st: SparkleState) -> bytearray:
     """星闪：随机亮点淡出。"""
     buf = bytearray(count * 3)
@@ -348,6 +375,7 @@ EFFECTS: Dict[str, Tuple[str, EffectFn]] = {
     "white50": ("50%白光", effect_white_half),
     "duck": ("鸭黄心跳", effect_duck),
     "comet": ("彗星", effect_comet),
+    "battery": ("剩余电量", effect_battery),
 }
 
 CYCLE_ORDER = [
@@ -521,6 +549,7 @@ def run_remote(
     signal.signal(signal.SIGINT, _stop)
     signal.signal(signal.SIGTERM, _stop)
 
+    global _battery_soc
     st = SparkleState()
     name = start_name if start_name == "off" or start_name in EFFECTS else "flow"
     bright = brightness
@@ -563,6 +592,19 @@ def run_remote(
                             bright = max(1, min(255, int(float(cmd.split()[1]))))
                         except (IndexError, ValueError):
                             print(f"亮度需要 1-255：{cmd}", flush=True)
+                        continue
+                    if cmd.startswith("soc ") or cmd.startswith("battery "):
+                        try:
+                            _battery_soc = max(0.0, min(100.0, float(cmd.split()[1])))
+                            if cmd.startswith("battery "):
+                                # `battery 72`：切到电量灯效并更新百分比
+                                if name != "battery":
+                                    name = "battery"
+                                    n = 0
+                                    st.reset()
+                                    print("灯效 剩余电量", flush=True)
+                        except (IndexError, ValueError):
+                            print(f"电量需要 0-100：{cmd}", flush=True)
                         continue
                     if cmd == "off" or cmd in EFFECTS:
                         if cmd != name:

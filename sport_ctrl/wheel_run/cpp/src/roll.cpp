@@ -110,7 +110,8 @@ std::vector<std::string> split_csv(const std::string& line) {
 
 }  // namespace
 
-constexpr const char* kRollObs[48] = {
+// cyberduck_roulade_nophase_obs46_v1：无 progress/head_latch。
+constexpr const char* kRollObs[46] = {
     "gyro_x", "gyro_y", "gyro_z", "grav_x", "grav_y", "grav_z",
     "q_r_hip_yaw", "q_r_hip_roll", "q_r_hip_pitch", "q_r_calf",
     "q_l_hip_yaw", "q_l_hip_roll", "q_l_hip_pitch", "q_l_calf",
@@ -121,7 +122,6 @@ constexpr const char* kRollObs[48] = {
     "prev_r_hip_yaw", "prev_r_hip_roll", "prev_r_hip_pitch", "prev_r_calf",
     "prev_l_hip_yaw", "prev_l_hip_roll", "prev_l_hip_pitch", "prev_l_calf",
     "prev_neck_pitch", "prev_head_pitch", "prev_head_yaw", "prev_head_roll", "prev_r_ankle", "prev_l_ankle",
-    "phase_0", "phase_1",
 };
 constexpr const char* kRollAct[14] = {
     "act_r_hip_yaw", "act_r_hip_roll", "act_r_hip_pitch", "act_r_calf",
@@ -280,8 +280,8 @@ bool Roll::load(const std::string& path) {
         reason_ = "权重头不完整";
         return false;
     }
-    if (magic != kMagic || obs != 48 || h0 != 512 || h1 != 256 || h2 != 128 || act != 14) {
-        reason_ = "权重尺寸和向前翻滚策略不一致";
+    if (magic != kMagic || obs != 46 || h0 != 512 || h1 != 256 || h2 != 128 || act != 14) {
+        reason_ = "权重尺寸和 nophase/46 翻滚策略不一致";
         return false;
     }
     if (!read_exact(in, mean_, sizeof(mean_)) || !read_exact(in, std_, sizeof(std_)) || !read_exact(in, w0_, sizeof(w0_)) ||
@@ -470,9 +470,6 @@ void Roll::step(float dt, const RollSense& in, RollGoal& out) {
         return;
     }
     angle_ += in.gyro[1] * dt;
-    float progress = angle_ / static_cast<float>(kTwoPi);
-    if (progress < 0.f) progress = 0.f;
-    if (progress > 1.f) progress = 1.f;
 
     float q[14]{};
     float qd[14]{};
@@ -495,7 +492,7 @@ void Roll::step(float dt, const RollSense& in, RollGoal& out) {
     for (int i = 0; i < 2; ++i) qd[12 + i] = kWheelSign[i] * in.vel[kWheelCan[i]];
     for (int i = 0; i < 14; ++i) q_prev_[i] = q[i];
 
-    float obs[48]{};
+    float obs[46]{};
     obs[0] = in.gyro[0];
     obs[1] = in.gyro[1];
     obs[2] = in.gyro[2];
@@ -505,17 +502,15 @@ void Roll::step(float dt, const RollSense& in, RollGoal& out) {
     for (int i = 0; i < 12; ++i) obs[6 + i] = encode_pos(q[i], kJoints[i].lo, kJoints[i].hi, kJoints[i].latent);
     for (int i = 0; i < 14; ++i) obs[18 + i] = qd[i];
     for (int i = 0; i < 14; ++i) obs[32 + i] = last_action_[i];
-    obs[46] = progress;
-    obs[47] = progress;
-    float raw[48];
-    for (int i = 0; i < 48; ++i) raw[i] = obs[i];
-    for (int i = 0; i < 48; ++i) obs[i] = (obs[i] - mean_[i]) / (std_[i] + kNormEps);
+    float raw[46];
+    for (int i = 0; i < 46; ++i) raw[i] = obs[i];
+    for (int i = 0; i < 46; ++i) obs[i] = (obs[i] - mean_[i]) / (std_[i] + kNormEps);
 
     float h0[512];
     float h1[256];
     float h2[128];
     float act[14];
-    linear(w0_, b0_, obs, h0, 512, 48, true);
+    linear(w0_, b0_, obs, h0, 512, 46, true);
     linear(w1_, b1_, h0, h1, 256, 512, true);
     linear(w2_, b2_, h1, h2, 128, 256, true);
     linear(w3_, b3_, h2, act, 14, 128, false);
@@ -524,7 +519,7 @@ void Roll::step(float dt, const RollSense& in, RollGoal& out) {
     if (act[13] > kWheelLimit) act[13] = kWheelLimit;
     if (act[13] < -kWheelLimit) act[13] = -kWheelLimit;
     for (int i = 0; i < 14; ++i) last_action_[i] = act[i];
-    log_policy_run("roll", kRollObs, 48, raw, kRollAct, 14, act);
+    log_policy_run("roll", kRollObs, 46, raw, kRollAct, 14, act);
     emit_action(act, out);
 }
 

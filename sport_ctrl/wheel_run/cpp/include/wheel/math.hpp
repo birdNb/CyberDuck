@@ -14,6 +14,16 @@ constexpr float kYHoldS = 1.f;
 constexpr float kBCooldownS = 0.6f;  // B 卸力防抖，避免边沿连触发把总线灌死
 constexpr float kRollRateDegS = 24.f;
 constexpr int kChaseLead = 1900;
+// 12 号电机 0x0F 母线电压 → 剩余电量。19.2V=0%，25.2V=100%。
+constexpr int kBattVoltId = 12;
+constexpr float kBattEmptyV = 19.2f;
+constexpr float kBattFullV = 25.2f;
+
+inline float battery_percent(float volts) {
+    const float span = kBattFullV - kBattEmptyV;
+    if (span <= 1e-3f) return 0.f;
+    return std::clamp((volts - kBattEmptyV) / span * 100.f, 0.f, 100.f);
+}
 
 inline int16_t clip_i16(int value) {
     if (value > 32700) return 32700;

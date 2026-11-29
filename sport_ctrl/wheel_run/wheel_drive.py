@@ -179,6 +179,29 @@ LOG_DIR = RUN_DIR / "logs"
 diag = None
 
 
+def prune_csv_logs(directory: Path, prefix: str, keep: int = 10) -> None:
+    """同一前缀的 *.csv 只留最新 keep 个。前缀后须是时间戳数字，避免 drive_ 误匹配 drive_cpp_。"""
+    if keep < 1 or not directory.is_dir():
+        return
+    hits: list[Path] = []
+    for p in directory.iterdir():
+        name = p.name
+        if not (p.is_file() and name.startswith(prefix) and name.endswith(".csv")):
+            continue
+        if len(name) <= len(prefix) or not name[len(prefix)].isdigit():
+            continue
+        hits.append(p)
+    if len(hits) <= keep:
+        return
+    hits.sort(key=lambda x: x.stat().st_mtime, reverse=True)
+    for old in hits[keep:]:
+        try:
+            old.unlink()
+            print(f"日志清理：删除 {old}", flush=True)
+        except OSError:
+            pass
+
+
 def can_counters(iface: str = "can0") -> dict[str, int]:
     base = Path(f"/sys/class/net/{iface}/statistics")
     out: dict[str, int] = {}
@@ -395,7 +418,7 @@ def wait_for_y(
     bus=None,
     ids: list[int] | None = None,
     stand_deg: dict[int, float] | None = None,
-    torque_nm: float = 1.0,
+    torque_nm: float = 2.0,
     period: float = 0.02,
     mouth: "Mouth | None" = None,
     led: "LedRing | None" = None,
@@ -598,6 +621,7 @@ class LedRing:
     """
 
     ORDER = (
+        ("battery", "剩余电量"),
         ("comet", "彗星"),
         ("breathe-fast", "快闪呼吸"),
         ("flow", "流水灯"),
@@ -616,6 +640,7 @@ class LedRing:
         self.fifo = Path("/tmp/cyberduck-led.fifo")
         self.fifo_fd = -1
         self._bright = -1
+        self._batt_pct = -1.0
 
     def _open_fifo(self) -> None:
         if self.fifo.exists():
@@ -702,7 +727,7 @@ class LedRing:
         # 默认彗星：力矩模式在静止时只有约 5% 亮度，看起来像「没灯效」。
         cmd = [
             "/usr/bin/python3", "-u", str(script),
-            "--remote", "--fifo", str(self.fifo), "--effect", "comet",
+            "--remote", "--fifo", str(self.fifo), "--effect", "battery",
             "--brightness", "48",
             "--no-sudo", "--chip", "4", "--line", "57",
         ]
@@ -743,11 +768,12 @@ class LedRing:
                 except OSError as exc:
                     print(f"灯环命令管道打不开：{exc}")
                 self.index = next(
-                    i for i, (key, _label) in enumerate(self.ORDER) if key == "comet"
+                    i for i, (key, _label) in enumerate(self.ORDER) if key == "battery"
                 )
                 self.label = self.ORDER[self.index][1]
                 self._bright = 48
-                print("灯环已接通，当前彗星（亮度 48）。手柄 X 切换灯效。")
+                self._batt_pct = -1.0
+                print("灯环已接通，当前剩余电量灯效（亮度 48）。手柄 X 切换灯效。")
                 return
             if line:
                 print(line)
@@ -782,7 +808,10 @@ class LedRing:
             else:
                 os.write(self.fifo_fd, b"b 48\n")
                 self._bright = 48
-            os.write(self.fifo_fd, (key + "\n").encode())
+            if key == "battery" and self._batt_pct >= 0.0:
+                os.write(self.fifo_fd, f"battery {self._batt_pct:.1f}\n".encode())
+            else:
+                os.write(self.fifo_fd, (key + "\n").encode())
         except OSError:
             return f"{label}（灯环写失败）"
         return label
@@ -799,6 +828,36 @@ class LedRing:
         self._bright = level
         try:
             os.write(self.fifo_fd, f"b {level}\n".encode())
+        except OSError:
+            self.fifo_fd = -1
+
+    def set_battery(self, pct: float) -> None:
+        """剩余电量灯效：0~100%。在 battery 灯效下更新；首次有效读数切到电量灯。"""
+        if self.fifo_fd < 0:
+            return
+        pct = max(0.0, min(100.0, float(pct)))
+        cur = getattr(self, "_batt_pct", -1.0)
+        on_batt = self.index >= 0 and self.ORDER[self.index][0] == "battery"
+        # 还没切到电量灯、且第一次拿到有效电量时，自动切过去。
+        if not on_batt and cur < 0.0 and pct > 0.5:
+            self.index = next(i for i, (key, _) in enumerate(self.ORDER) if key == "battery")
+            self.label = self.ORDER[self.index][1]
+            on_batt = True
+            try:
+                os.write(self.fifo_fd, b"b 48\n")
+                os.write(self.fifo_fd, f"battery {pct:.1f}\n".encode())
+                self._batt_pct = pct
+                self._bright = 48
+            except OSError:
+                self.fifo_fd = -1
+            return
+        if not on_batt:
+            return
+        if abs(pct - cur) < 1.0:
+            return
+        self._batt_pct = pct
+        try:
+            os.write(self.fifo_fd, f"soc {pct:.1f}\n".encode())
         except OSError:
             self.fifo_fd = -1
 
@@ -2478,6 +2537,7 @@ def main() -> int:
             LOG_DIR.mkdir(parents=True, exist_ok=True)
             log_path = LOG_DIR / f"drive_{time.strftime('%Y%m%d_%H%M%S')}.csv"
             log_f = log_path.open("w", newline="", encoding="utf-8", buffering=1)
+            prune_csv_logs(LOG_DIR, "drive_", 10)
             writer = csv.writer(log_f)
             writer.writerow(
                 [

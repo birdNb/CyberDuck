@@ -10,7 +10,9 @@
 #include "wheel/bus.hpp"
 #include "wheel/can_log.hpp"
 #include "wheel/config.hpp"
+#include "wheel/log_prune.hpp"
 #include "wheel/math.hpp"
+#include "wheel/policy_log.hpp"
 
 #include <linux/gpio.h>
 #include <linux/joystick.h>
@@ -72,7 +74,7 @@ struct ShowCmd {
     float n11 = 0;
     float n12 = 0;
     float nvel = 1.2f;
-    float ntq = 1.f;
+    float ntq = 2.f;
     bool lock_wheels = false;
     bool has_servo = false;
     float servo_yaw = 0;
@@ -195,7 +197,7 @@ struct Job {
     float start_deg[16]{};
     float goal_deg[16]{};
     uint16_t mask = 0;
-    float torque = 1;
+    float torque = 2;
     float vel = 1.5f;
 };
 
@@ -286,6 +288,8 @@ struct State {
     std::atomic<uint32_t> roll_bits{0};
     std::atomic<uint32_t> lean_bits{0};
     std::atomic<uint32_t> hip_bits{0};
+    std::atomic<uint32_t> bus_v_bits{0};     // 12 号 0x0F 母线电压
+    std::atomic<uint32_t> batt_pct_bits{0};  // 19.2~25.2V → 0~100%
     std::atomic<int> hip_frozen{0};
     std::atomic<int> lean_dir{0};
     std::atomic<int> fifo_can{0};
@@ -831,9 +835,10 @@ void* body_thread(void* arg) {
                 }
                 if (s->getup_on.load() && !s->roll_on.load()) {
                     const GetupGoal& goal = s->getup_goal;
+                    float vel = goal.cmd_vel > 0.1f ? goal.cmd_vel : 15.708f;
                     for (int id = 1; id <= 15; ++id) {
                         if (goal.tq[id] <= 0.f) continue;
-                        put_deg(s, id, goal.deg[id], 6.f, goal.tq[id]);
+                        put_deg(s, id, goal.deg[id], vel, goal.tq[id]);
                     }
                 }
                 if (s->roll_on.load()) {
@@ -978,9 +983,11 @@ void* can_thread(void* arg) {
     int rr_cmd = 1;
     uint64_t last_wheel_q = 0;
     uint64_t last_wheel_cmd = 0;
+    uint64_t last_volt_q = 0;
     uint64_t last_stop_burst_ns = 0;
     int stop_rounds_left = 0;
     constexpr uint64_t kWheelCmdPeriodNs = 100000000ull;  // 轮速最多 10 Hz，防止 PCAN 缓冲爆掉
+    constexpr uint64_t kVoltPeriodNs = 500000000ull;      // 12 号电压 2 Hz
     struct Track {
         float deg = 0;
         uint64_t ns = 0;
@@ -1040,10 +1047,11 @@ void* can_thread(void* arg) {
                     }
                 }
             } else if (getup_goal.active) {
+                float vel = getup_goal.cmd_vel > 0.1f ? getup_goal.cmd_vel : 15.708f;
                 for (int id = 1; id <= 15; ++id) {
                     if (!(s->online & bit(id)) || is_wheel(id) || getup_goal.tq[id] <= 0.f) continue;
                     float deg = getup_goal.deg[id];
-                    if (s->bus->send_position(id, pos_to_int(deg2rad(deg)), 6.f, getup_goal.tq[id])) {
+                    if (s->bus->send_position(id, pos_to_int(deg2rad(deg)), vel, getup_goal.tq[id])) {
                         track[id].deg = deg;
                         track[id].ns = t0;
                         track[id].valid = true;
@@ -1138,7 +1146,25 @@ void* can_thread(void* arg) {
             fail(s->bus->send_status(id));
             --sample_budget;
         }
+        // 只问 12 号 0x0F 母线电压，2 Hz，wait/drive 都读，供电量灯和策略 CSV。
+        if ((s->online & bit(kBattVoltId)) && t0 - last_volt_q >= kVoltPeriodNs) {
+            fail(s->bus->send_voltage(kBattVoltId));
+            last_volt_q = t0;
+        }
         ingest(s);
+        {
+            Feedback vb;
+            {
+                Lock lk(s->mu_fb);
+                vb = s->fb[kBattVoltId];
+            }
+            if (vb.voltage > 5.f) {
+                float pct = battery_percent(vb.voltage);
+                store_f(s->bus_v_bits, vb.voltage);
+                store_f(s->batt_pct_bits, pct);
+                set_policy_bus_metrics(vb.voltage, pct);
+            }
+        }
         if (ph == PhStop && stop_rounds_left > 0 && t0 - last_stop_burst_ns >= 40000000ull) {
             for (int id = 1; id <= 15; ++id)
                 if (s->online & bit(id)) fail(s->bus->send_stop(id));
@@ -1455,7 +1481,7 @@ int write_packet(int fd, const char* data, size_t n) {
 void apply_show_line(ShowCmd& cmd, const char* line) {
     if (std::strncmp(line, "N ", 2) == 0) {
         int on = 0;
-        float a = 0, b = 0, vel = 1.2f, tq = 1.f;
+        float a = 0, b = 0, vel = 1.2f, tq = 2.f;
         if (std::sscanf(line, "N %d %f %f %f %f", &on, &a, &b, &vel, &tq) >= 1) {
             cmd.neck = on != 0;
             if (cmd.neck) {
@@ -1629,6 +1655,8 @@ void* show_thread(void* arg) {
                 n += std::snprintf(out + n, sizeof(out) - static_cast<size_t>(n), "G 0\n");
             }
             n += std::snprintf(out + n, sizeof(out) - static_cast<size_t>(n), "P %s\n", phase_name(s->phase.load()));
+            n += std::snprintf(out + n, sizeof(out) - static_cast<size_t>(n), "B %.3f %.1f\n", load_f(s->bus_v_bits),
+                               load_f(s->batt_pct_bits));
             ImuSnap imu = copy_imu(s);
             if (imu.ok) {
                 n += std::snprintf(out + n, sizeof(out) - static_cast<size_t>(n), "I 1 %.5f %.5f %.5f %.5f %.5f %.5f\n",
@@ -1781,7 +1809,7 @@ void tick_roll(State* s) {
     }
     if (goal.say_ready) {
         if (s->roll.csv_mode()) std::printf("初始姿态到位，开始 CSV 慢放。\n");
-        else std::printf("初始姿态到位，开始 straight/2249 翻滚推理。日志 logs/policy_roll_*.csv。\n");
+        else std::printf("初始姿态到位，开始 nophase/3250 翻滚推理。日志 logs/policy_roll_*.csv。\n");
     }
     if (goal.say_stop) std::printf("LT+上：退出向前翻滚。\n");
     if (goal.say_done) {
@@ -1839,7 +1867,7 @@ void tick_getup(State* s) {
     s->getup.step(dt, sense, goal);
     if (goal.say_fall) std::printf("已倒地。起身策略在推理，按 LB 才执行。\n");
     if (goal.say_refuse) std::printf("还没倒地，起身策略不执行。\n");
-    if (goal.say_start) std::printf("LB：已倒地，起身策略开始执行。腿、头和脖子一起动，不限力矩，再按 LB 退出。\n");
+    if (goal.say_start) std::printf("LB：已倒地，起身策略开始执行。腿、头和脖子一起动，不限力矩，速度 150 RPM，再按 LB 退出。\n");
     if (goal.say_stop) std::printf("LB：退出起身策略。推理继续，不执行。\n");
     {
         Lock lk(s->mu_cmd);
@@ -1854,6 +1882,14 @@ int run(const Args& args) {
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
     if (args.can_log) can_log_open();
+    {
+        const char* log_dir = "/home/aidlux/cyberDuck/sport_ctrl/wheel_run/logs";
+        prune_csv_logs(log_dir, "drive_cpp_", 10);
+        prune_csv_logs(log_dir, "can_mix_", 10);
+        prune_csv_logs(log_dir, "policy_getup_", 10);
+        prune_csv_logs(log_dir, "policy_roll_", 10);
+        prune_csv_logs(log_dir, "drive_", 10);
+    }
     if (mlockall(MCL_CURRENT | MCL_FUTURE) != 0) {
         std::printf("内存没有锁住（%s）。实时节拍仍按时钟走。\n", std::strerror(errno));
     }
@@ -1864,6 +1900,11 @@ int run(const Args& args) {
     if (!load_yaml(args.config, s->cfg, err)) {
         std::fprintf(stderr, "%s\n", err.c_str());
         return 2;
+    }
+    // pose_config.yaml 的 torque_nm 作为站立/过渡/髋保护力矩。
+    if (s->cfg.torque > 0.0) {
+        s->args.torque = static_cast<float>(s->cfg.torque);
+        s->args.hip_torque = s->args.torque;
     }
     auto it = s->cfg.poses.find(args.pose);
     if (it == s->cfg.poses.end() || it->second.mask == 0) {
@@ -1964,12 +2005,12 @@ int run(const Args& args) {
         }
     }
     if (s->getup.load("/home/aidlux/cyberDuck/sport_ctrl/policies/倒地起身/actor_1999.bin")) {
-        std::printf("起身策略已载入本程序。推理一直在跑。倒地后按 LB 才执行，再按 LB 退出。\n");
+        std::printf("起身策略已载入 倒地起身/1999。推理一直在跑。倒地后按 LB 才执行，再按 LB 退出。\n");
     } else {
         std::printf("起身策略没载入（%s）。\n", s->getup.reason().c_str());
     }
-    if (s->roll.load("/home/aidlux/cyberDuck/sport_ctrl/policies/cyberduck_v2_roulade_straight_2249/actor_2249.bin")) {
-        std::printf("向前翻滚 straight/2249 已载入。符号对齐 check_joint_signs。按住 LT+上：先到仿真默认姿态，再推理 5 秒。力矩 2 N·m，速度 150 RPM。\n");
+    if (s->roll.load("/home/aidlux/cyberDuck/sport_ctrl/policies/cyberduck_v2_roulade_nophase_best/actor_3250.bin")) {
+        std::printf("向前翻滚 nophase/3250 已载入（actor 46，无 phase）。符号对齐 check_joint_signs。按住 LT+上：先到仿真默认姿态，再推理 5 秒。力矩 2 N·m，速度 150 RPM。\n");
     } else {
         std::printf("向前翻滚没载入（%s）。\n", s->roll.reason().c_str());
     }
@@ -2072,7 +2113,8 @@ int run(const Args& args) {
         close_log();
         log = std::fopen(path.c_str(), "w");
         if (log) {
-            std::fprintf(log, "t_s,fwd,turn,spin,gear,height_u,roll_u,cmd_l,cmd_r,fb_l,fb_r,tor_l,tor_r,voltage,lean,hip,balance,can_us,wheel_us,late_can,late_wheel,tx_fail\n");
+            prune_csv_logs(dir.c_str(), "drive_cpp_", 10);
+            std::fprintf(log, "t_s,fwd,turn,spin,gear,height_u,roll_u,cmd_l,cmd_r,fb_l,fb_r,tor_l,tor_r,voltage_v,battery_pct,lean,hip,balance,can_us,wheel_us,late_can,late_wheel,tx_fail\n");
             std::printf("驾驶日志 %s\n", path.c_str());
         }
         std::printf("已站稳。前 %.0f 秒轮速为 0。左摇杆前进和转弯，右摇杆左右自转、上下升降。\n", kSpeedArmS);
@@ -2213,27 +2255,30 @@ int run(const Args& args) {
             if (log && now >= next_log) {
                 Feedback fl = copy_fb(s, s->left_id);
                 Feedback fr = copy_fb(s, s->right_id);
-                float volts = copy_fb(s, 6).voltage;
-                std::fprintf(log, "%.3f,%.3f,%.3f,%.3f,%d,%.4f,%.4f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.2f,%.2f,%.2f,%d,%u,%u,%u,%u,%u\n",
+                float volts = load_f(s->bus_v_bits);
+                float pct = load_f(s->batt_pct_bits);
+                std::fprintf(log, "%.3f,%.3f,%.3f,%.3f,%d,%.4f,%.4f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.2f,%.1f,%.2f,%.2f,%d,%u,%u,%u,%u,%u\n",
                              now - static_cast<double>(s->drive_t0_ns.load()) * 1e-9, pad.fwd, pad.turn, pad.spin, pad.gear,
                              load_f(s->height_bits), load_f(s->roll_bits), load_f(s->cmd_l_bits), load_f(s->cmd_r_bits),
                              fl.velocity * wheel_sign(s->left_id), fr.velocity * wheel_sign(s->right_id),
-                             fl.torque * wheel_sign(s->left_id), fr.torque * wheel_sign(s->right_id), volts, load_f(s->lean_bits),
-                             load_f(s->hip_bits), s->balance_on.load() ? 1 : 0, s->can_us.load(), s->wheel_us.load(),
-                             s->late_can.load(), s->late_wheel.load(), s->tx_fail.load());
+                             fl.torque * wheel_sign(s->left_id), fr.torque * wheel_sign(s->right_id), volts, pct,
+                             load_f(s->lean_bits), load_f(s->hip_bits), s->balance_on.load() ? 1 : 0, s->can_us.load(),
+                             s->wheel_us.load(), s->late_can.load(), s->late_wheel.load(), s->tx_fail.load());
                 next_log = now + 0.05;
             }
             if (now >= next_print) {
                 Feedback fl = copy_fb(s, s->left_id);
                 Feedback fr = copy_fb(s, s->right_id);
-                float volts = copy_fb(s, 6).voltage;
+                float volts = load_f(s->bus_v_bits);
+                float pct = load_f(s->batt_pct_bits);
                 std::printf("t=%5.1f  杆 %+.2f/%+.2f/%+.2f  升降 %.2f 侧倾 %+.2f 前倾 %+.1f 补偿 %+.1f  %s  "
-                            "轮令 %+.2f/%+.2f  反馈 %+.2f/%+.2f  %.1fV  CAN %u us 迟到 %u/%u 发送失败 %u  tx %d\n",
+                            "轮令 %+.2f/%+.2f  反馈 %+.2f/%+.2f  %.1fV %.0f%%  CAN %u us 迟到 %u/%u 发送失败 %u  tx %d\n",
                             now - static_cast<double>(s->drive_t0_ns.load()) * 1e-9, pad.fwd, pad.turn, pad.spin,
                             load_f(s->height_bits), load_f(s->roll_bits), load_f(s->lean_bits), load_f(s->hip_bits),
                             s->balance_on.load() ? "平衡开" : "平衡关", load_f(s->cmd_l_bits), load_f(s->cmd_r_bits),
-                            fl.velocity * wheel_sign(s->left_id), fr.velocity * wheel_sign(s->right_id), volts, s->can_us.load(),
-                            s->late_can.load(), s->late_wheel.load(), s->tx_fail.load(), read_counter(args.iface, "tx_packets"));
+                            fl.velocity * wheel_sign(s->left_id), fr.velocity * wheel_sign(s->right_id), volts, pct,
+                            s->can_us.load(), s->late_can.load(), s->late_wheel.load(), s->tx_fail.load(),
+                            read_counter(args.iface, "tx_packets"));
                 next_print = now + 0.5;
             }
         }

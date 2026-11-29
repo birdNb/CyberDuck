@@ -50,6 +50,21 @@ DecodeResult decode_feedback(Feedback& fb, const uint8_t* data, int dlc, uint64_
         r.position = true;
         return r;
     }
+    // 新固件母线电压：查询码 0x0F，Byte1..2 小端 int16，1 LSB = 0.1 V。
+    if (cmd == 0x0F && dlc >= 3) {
+        fb.voltage = static_cast<float>(read_i16(data + 1)) * 0.1f;
+        r.any = true;
+        return r;
+    }
+    // 旧 0x0D：mode, fault, volt@3；新固件该字段常为 0，仅作兼容。
+    if (cmd == 0x0D && dlc >= 5) {
+        fb.mode = data[1];
+        fb.fault = data[2];
+        float v = static_cast<float>(read_i16(data + 3)) * 0.1f;
+        if (v > 5.f) fb.voltage = v;
+        r.any = true;
+        return r;
+    }
     if (cmd == 0x04 || cmd == 0x05 || cmd == 0x07 || cmd == 0x03) {
         r.any = true;
         return r;
@@ -158,7 +173,8 @@ bool Bus::send_temp(int id) {
 }
 
 bool Bus::send_voltage(int id) {
-    const uint8_t d[2] = {0x00, 0x0D};
+    // 新固件用 0x0F 读母线电压；旧 0x0D 电压字段常为 0。
+    const uint8_t d[2] = {0x00, 0x0F};
     return send(id, d, 2);
 }
 

@@ -1,0 +1,10 @@
+{
+  "note": "fixed yaw=0, 16 env, 245 steps, seed 0; displacement relative to spawn (world x=forward, +y=left)",
+  "num_envs": 16,
+  "max_forward_m": 0.344,
+  "max_abs_lateral_m": 0.698,
+  "final_yaw_deg": 70.4,
+  "final_x_m": 0.321,
+  "final_y_m": 0.698,
+  "success_rate": 0.9375
+}

@@ -13,6 +13,10 @@ constexpr float kFallenGz = -0.7f;
 constexpr float kFallenHoldS = 0.3f;
 constexpr float kNormEps = 1e-2f;
 constexpr float kWheelLimit = 2.f;
+// 起身不软件限力矩：300 N·m 顶到协议量程。
+constexpr float kGetupTorqueNm = 300.f;
+// 150 RPM ≈ 15.708 rad/s。
+constexpr float kGetupCmdVelRadS = 15.708f;
 constexpr uint32_t kMagic = 0x50554443u;
 
 struct Joint {
@@ -215,6 +219,7 @@ void Getup::step(float dt, const GetupSense& in, GetupGoal& out) {
     if (active_) log_policy_run("getup", kGetupObs, 46, raw, kGetupAct, 14, act);
 
     out.active = active_;
+    out.cmd_vel = kGetupCmdVelRadS;
     if (!active_) return;
     for (int i = 0; i < 12; ++i) {
         const Joint& j = kJoints[i];
@@ -225,8 +230,8 @@ void Getup::step(float dt, const GetupSense& in, GetupGoal& out) {
             else out.roll = deg;
         } else if (j.can >= 1 && j.can <= 15) {
             out.deg[j.can] = deg;
-            // 0x1F 必须带力矩字段。300 N·m 顶到协议量程，等于不施加软件力矩限制。
-            out.tq[j.can] = 300.f;
+            // 起身阶段不施加软件力矩限制。
+            out.tq[j.can] = kGetupTorqueNm;
         }
     }
 }

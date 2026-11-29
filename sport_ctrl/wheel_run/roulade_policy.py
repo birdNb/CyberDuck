@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""向前翻滚策略。权重来自 sport_ctrl/policies/cyberduck_v2_roulade_straight_2249。
+"""向前翻滚策略。权重来自 sport_ctrl/policies/cyberduck_v2_roulade_nophase_best。
 
-观测 48 维：gyro3 + gravity3 + joint_pos12 + joint_vel14 + last_action14 + phase2。
+观测 46 维：gyro3 + gravity3 + joint_pos12 + joint_vel14 + last_action14（无 progress/phase）。
 动作 14 维：12 路位置 + 2 路踝速度（策略踝速不写电机；翻滚时手柄轮行仍可用）。
 实机主路径在 C++（LT+上）；本模块给 show_bridge 头部跟随用。
 """
@@ -17,11 +17,11 @@ from pathlib import Path
 
 import numpy as np
 
-POLICY_DIR = Path(__file__).resolve().parents[1] / "policies" / "cyberduck_v2_roulade_straight_2249"
+POLICY_DIR = Path(__file__).resolve().parents[1] / "policies" / "cyberduck_v2_roulade_nophase_best"
 PRIMARY_PT = POLICY_DIR / "model.pt"
 TORQUE_NM = 2.0
 NORM_EPS = 1e-2
-OBS_DIM = 48
+OBS_DIM = 46
 EPISODE_S = 5.0
 WHEEL_ACTION_LIMIT = 2.0
 
@@ -146,11 +146,11 @@ class RouladePolicy:
     def status_line(self) -> str:
         if self.ready and self.path is not None:
             return (
-                f"前左翻滚已加载 {self.path.name}。"
+                f"前滚 nophase 已加载 {self.path.name}。"
                 f"站立后按 A 触发，再按 A 或满 {EPISODE_S:.0f}s 退出。"
                 f"身体力矩 {TORQUE_NM:.0f} N·m；翻滚时手柄轮行仍开，可推摇杆给前进速度。"
             )
-        return f"前左翻滚没加载（{self.reason}）。"
+        return f"前滚 nophase 没加载（{self.reason}）。"
 
     def _load(self) -> None:
         if self.path is None:
@@ -200,7 +200,7 @@ class RouladePolicy:
         self.q_prev = None
         self.elapsed = 0.0
         print(
-            f"A：前左翻滚生效（{self.path.name if self.path else '?'}）。"
+            f"A：前滚 nophase 生效（{self.path.name if self.path else '?'}）。"
             f"身体力矩 {TORQUE_NM:.0f} N·m；手柄轮行仍可用，推摇杆给前进速度。"
             f"再按 A 或满 {EPISODE_S:.0f}s 退出。",
             flush=True,
@@ -251,12 +251,6 @@ class RouladePolicy:
         self.q_prev = q.copy()
         return qd
 
-    def _phase(self) -> tuple[float, float]:
-        # 回合进度相位：sin/cos(2π t/T)。训练里常见的 2 维 phase 编码。
-        u = max(0.0, min(1.0, self.elapsed / EPISODE_S))
-        ang = 2.0 * math.pi * u
-        return math.sin(ang), math.cos(ang)
-
     def _step(self, dt, gravity, gyro, bus, servo_deg) -> dict[int, float] | None:
         q = self._q_sim(bus, servo_deg)
         qd = self._q_dot(dt, q, bus)
@@ -267,9 +261,6 @@ class RouladePolicy:
             obs[6 + i] = _encode_pos(q[i], lo, hi, lat)
         obs[18:32] = qd
         obs[32:46] = self.last_action
-        s, c = self._phase()
-        obs[46] = s
-        obs[47] = c
         action = self._infer(obs)
         if action is None:
             return None

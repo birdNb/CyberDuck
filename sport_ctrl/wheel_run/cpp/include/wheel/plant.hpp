@@ -13,8 +13,8 @@ struct Args {
     float spin = 8.f;
     float accel = 40.f;
     float smooth = 0.04f;
-    float torque = 1.f;
-    float hip_torque = 1.f;
+    float torque = 2.f;
+    float hip_torque = 2.f;
     float wheel_torque = 3.f;
     float height_rate = 0.15f;
     float balance_kp = 1.f;

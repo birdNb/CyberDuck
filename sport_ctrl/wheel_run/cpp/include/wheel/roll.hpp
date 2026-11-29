@@ -77,9 +77,9 @@ private:
     float q_prev_[14]{};
     float last_action_[14]{};
     std::vector<Frame> frames_;
-    float mean_[48]{};
-    float std_[48]{};
-    float w0_[512 * 48]{};
+    float mean_[46]{};
+    float std_[46]{};
+    float w0_[512 * 46]{};
     float b0_[512]{};
     float w1_[256 * 512]{};
     float b1_[256]{};

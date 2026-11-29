@@ -1,0 +1,78 @@
+{
+  "bundle": "cyberduck_v2_roulade_nophase_best",
+  "task": "CyberDuckV2-Flat-Roulade-Recovery-Speed150-NoPhase",
+  "description": "actor 46 维（去掉 progress/head_latch）、critic 55 维（保留 phase 作为特权输入）的前滚翻策略；面向实机 46 维部署 ABI。",
+  "source_run": "logs/rsl_rl/cyberduck_v2_roulade_recovery_speed150_nophase/2026-11-30_10-25-36_from_scratch_4096_seed0_actor46",
+  "source_checkpoint": "model_3250.pt",
+  "iteration": 3250,
+  "checkpoint": "model.pt",
+  "sha256": "d3613f9ab1701f6f195a4428fdbdb2b629b743d3a09aa23f6e6dd1d948057a11",
+  "contract": "cyberduck_roulade_nophase_obs46_v1",
+  "interface": {
+    "actor_observation_dim": 46,
+    "critic_observation_dim": 55,
+    "action_dim": 14,
+    "action_layout": "12 position joints + 2 ankle velocity joints (mouth held)",
+    "control_hz": 50,
+    "episode_length_s": 5.0
+  },
+  "deployment_obs": {
+    "actor_terms": [
+      "base_ang_vel(3)",
+      "projected_gravity(3)",
+      "joint_pos(12)",
+      "joint_vel(14)",
+      "last_action(14)"
+    ],
+    "hardware_provided": ["IMU gyro/gravity", "CAN+servo joint pos", "CAN wheel vel + servo diff", "runtime last_action"],
+    "note": "actor 不含 progress/head_latch；这两维只在训练期给 critic。"
+  },
+  "training": {
+    "num_envs": 4096,
+    "seed": 0,
+    "max_iterations": 6000,
+    "early_stop_iteration": 4500,
+    "selected_iteration": 3250,
+    "rewards": "Recovery-Speed150（含 150 RPM 仿真硬裁剪、head_tuck、对称模型、嘴部惩罚、下沉/站起课程）",
+    "head_contact_in_critic": true
+  },
+  "evaluation": {
+    "training_eval_32env": {
+      "success_rate": 0.96875,
+      "success_episodes": 31,
+      "reset_episodes": 32,
+      "mean_angle_deg": 368.9,
+      "head_contact_rate": 1.0,
+      "file": "metrics/eval_yaw0_64env_seed1.json"
+    },
+    "independent_64env_seed1": {
+      "success_rate": 0.9375,
+      "success_episodes": 60,
+      "reset_episodes": 64,
+      "head_contact_rate": 1.0,
+      "mean_angle_deg": 369.3,
+      "file": "metrics/eval_yaw0_64env_seed1.json"
+    }
+  },
+  "drift": {
+    "file": "metrics/drift_yaw0.json",
+    "max_forward_m": 0.344,
+    "max_abs_lateral_m": 0.698,
+    "final_yaw_deg": 70.4,
+    "note": "目前是向左过肩滚，横向位移约为前进的 2 倍；尚未做矢状面直线化。"
+  },
+  "status": {
+    "deployable_actor_dim": 46,
+    "success_rate": 0.9375,
+    "straight_sagittal": false,
+    "sim_only": true,
+    "onnx": false,
+    "hardware_calibrated": false
+  },
+  "warnings": [
+    "这是仿真 .pt 检查点，不是 ONNX，也未做实机标定。",
+    "skip 3500 之后的检查点：训练在 4000–4500 轮退化成多次空转并早停。",
+    "策略仍向左偏（横向约 0.70 m > 前进约 0.34 m，末朝向约 70°）。",
+    "部署时 runtime 需把 actor 改成 46 维并删除 obs[46]/[47]。"
+  ]
+}

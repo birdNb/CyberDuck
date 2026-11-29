@@ -7,6 +7,7 @@ add_executable(wheel_drive
     src/getup.cpp
     src/roll.cpp
     src/policy_log.cpp
+    src/log_prune.cpp
 )
 target_include_directories(wheel_drive PRIVATE
     include

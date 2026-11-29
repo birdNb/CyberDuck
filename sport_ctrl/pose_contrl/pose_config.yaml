@@ -15,7 +15,7 @@ motor_type: '3532_0'
 transition_s: 3.0
 hz: 50
 vel_limit: 1.0
-torque_nm: 1.0
+torque_nm: 2.0
 damping_torque_nm: 0.25
 poses:
   stand:
@@ -154,7 +154,7 @@ poses:
 neck:
   rate_deg_s: 40
   mouth_rate_deg_s: 200
-  torque_nm: 0.8
+  torque_nm: 2.0
   pitch:
     id: 11
     min_deg: -20.0

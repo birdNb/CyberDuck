@@ -32,7 +32,7 @@ from wheel_drive import (  # noqa: E402
     Mouth,
 )
 
-NECK_TQ = 1.0
+NECK_TQ = 2.0
 SKILL_TQ = 2.0
 SKILL_VEL = 6.0
 
@@ -117,6 +117,8 @@ def main() -> int:
     imu_ok = False
     prev = time.monotonic()
     led_x_at = 0.0
+    bus_v = 0.0
+    batt_pct = 0.0
 
     raw = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     deadline = time.monotonic() + 15.0
@@ -216,6 +218,9 @@ def main() -> int:
                         state.torque = float(parts[4])
                         age = int(float(parts[5]))
                         state.t_pos = 0.0 if age < 0 or age > 400 else now - age / 1000.0
+                elif parts[0] == "B" and len(parts) >= 3:
+                    bus_v = float(parts[1])
+                    batt_pct = float(parts[2])
 
             if phase == "wait":
                 if homing:
@@ -352,6 +357,8 @@ def main() -> int:
 
             torques = [abs(bus.motors[i].state.torque) for i in (1, 3, 6, 8)]
             led.set_torque_level(max(torques) / max(SKILL_TQ, 3.0))
+            if batt_pct > 0.0 or bus_v > 5.0:
+                led.set_battery(batt_pct)
             raw.sendall(("\n".join(reply) + "\n.\n").encode())
     finally:
         drop_head()

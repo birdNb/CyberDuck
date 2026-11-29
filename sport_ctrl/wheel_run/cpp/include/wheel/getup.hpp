@@ -21,6 +21,7 @@ struct GetupGoal {
     float tq[16]{};
     float yaw = 0.f;
     float roll = 0.f;
+    float cmd_vel = 15.708f;  // 150 RPM，与 hard150 对齐
     bool say_fall = false;
     bool say_start = false;
     bool say_stop = false;

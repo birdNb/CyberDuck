@@ -18,7 +18,7 @@ import numpy as np
 
 POLICY_DIR = Path(__file__).resolve().parents[1] / "policies" / "倒地起身"
 PRIMARY_PT = POLICY_DIR / "model_1999.pt"
-TORQUE_NM = 300.0
+TORQUE_NM = 300.0  # 起身不软件限力矩（顶满协议量程）
 # 直立重力约 (0, 0, -1)。倾斜超过约 45° 并持续一小段，才算倒地。
 FALLEN_GZ = -0.7
 FALLEN_HOLD_S = 0.3
@@ -26,10 +26,10 @@ FALLEN_HOLD_S = 0.3
 NORM_EPS = 1e-2
 WHEEL_ACTION_LIMIT = 2.0
 
-# model_1999.pt 契约 cyberduck_standup_obs46_v3_face_down_locked_wheels。
+# model_1999 契约 cyberduck_standup_obs46_v3_face_down_locked_wheels。
 # (名字, 电机或舵机号, 是否舵机, 仿真限位 lo/hi, 默认角, latent_offset, SIGN)
 # SIGN：仿真角 = SIGN × 电机弧度。编码器 0 对仿真 0。
-# 这份权重除脖子外 latent 都是 0，动作 0 落在关节行程中点。
+# 与现网 C++ getup 一致：除脖子外 latent 都是 0，动作 0 落在关节行程中点。
 POS_JOINTS = (
     ("r_hip_yaw", 5, False, -0.436, 0.436, 0.0, 0.0, -1.0),
     ("r_hip_roll", 4, False, -0.384, 0.384, 0.0, 0.0, -1.0),
@@ -156,7 +156,7 @@ class GetupPolicy:
             return (
                 f"倒地起身已加载 {self.path.name}。"
                 f"推理一直在跑，不执行。倒地后按 LB 才上关节，再按 LB 退出。"
-                f"不施加力矩限制，左右轮输出已屏蔽。"
+                f"力矩 {TORQUE_NM:.0f} N·m，左右轮输出已屏蔽。"
             )
         return f"倒地起身没加载（{self.reason}）。"
 
@@ -212,7 +212,7 @@ class GetupPolicy:
             else:
                 self.active = True
                 print(
-                    f"LB：已倒地，起身策略开始执行。轮子输出已屏蔽，不施加力矩限制。"
+                    f"LB：已倒地，起身策略开始执行。轮子输出已屏蔽，力矩 {TORQUE_NM:.0f} N·m。"
                     f"再按 LB 回到默认姿态。",
                     flush=True,
                 )

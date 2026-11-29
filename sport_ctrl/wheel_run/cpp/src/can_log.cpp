@@ -1,5 +1,6 @@
 #include "wheel/can_log.hpp"
 
+#include "wheel/log_prune.hpp"
 #include "wheel/math.hpp"
 
 #include <atomic>
@@ -41,7 +42,7 @@ const char* kind_of(const uint8_t* d, int dlc, bool rx) {
         if (d[0] == 0x0E) return "FB_STAT";
         if (d[0] == 0x04) return "FB_PING";
         if (d[0] == 0x0C) return "FB_TEMP";
-        if (d[0] == 0x0D) return "FB_VOLT";
+        if (d[0] == 0x0F || d[0] == 0x0D) return "FB_VOLT";
         return "FB_OTHER";
     }
     if (d[0] == 0x1F) return "TX_POS";
@@ -51,7 +52,7 @@ const char* kind_of(const uint8_t* d, int dlc, bool rx) {
         if (d[1] == 0x0E) return "TX_QSTAT";
         if (d[1] == 0x04) return "TX_QPING";
         if (d[1] == 0x0C) return "TX_QTEMP";
-        if (d[1] == 0x0D) return "TX_QVOLT";
+        if (d[1] == 0x0F || d[1] == 0x0D) return "TX_QVOLT";
         return "TX_QUERY";
     }
     return "TX_OTHER";
@@ -106,6 +107,7 @@ void can_log_open() {
     std::snprintf(path, sizeof(path), "/home/aidlux/cyberDuck/sport_ctrl/wheel_run/logs/can_mix_%s.csv", stamp);
     g_fp = std::fopen(path, "w");
     if (!g_fp) return;
+    prune_csv_logs("/home/aidlux/cyberDuck/sport_ctrl/wheel_run/logs", "can_mix_", 10);
     setvbuf(g_fp, nullptr, _IOFBF, 1 << 16);
     std::fprintf(g_fp, "t_s,dir,id,arb,dlc,hex,kind,query,pos_rad,vel_rad_s,tqe_nm,fault\n");
     std::fprintf(g_fp, "# TX arb=0x18000|id  RX arb=0x10000|(id<<8)  POS=0x1F VEL=0x1C QSTAT=00 0E\n");

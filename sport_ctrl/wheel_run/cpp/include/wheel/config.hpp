@@ -19,7 +19,7 @@ struct YamlCfg {
     double hz = 50;
     double transition_s = 3;
     double vel_limit = 1;
-    double torque = 1;
+    double torque = 2;
     std::unordered_map<std::string, Pose> poses;
 };
 
