@@ -42,8 +42,10 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <fstream>
 #include <memory>
 #include <string>
+#include <vector>
 
 extern char** environ;
 
@@ -2001,6 +2003,59 @@ int run(const Args& args) {
             std::printf("IMU 没打开（IIC0 GPIO44/45 @ 0x6B），自平衡/翻滚不可用。\n");
             s->imu.reset();
         } else {
+            // 与 Python LSM6 一致：读 locomotion/config/imu_mount.json（R @ v_sensor = v_base）。
+            const char* mount_paths[] = {
+                "/home/aidlux/cyberDuck/sport_ctrl/locomotion/config/imu_mount.json",
+                "/home/aidlux/microDuckPro/sport_ctrl/locomotion/config/imu_mount.json",
+            };
+            bool mounted = false;
+            for (const char* mp : mount_paths) {
+                std::ifstream in(mp);
+                if (!in) continue;
+                std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                auto pos = text.find("\"R\"");
+                if (pos == std::string::npos) continue;
+                pos = text.find('[', pos);
+                if (pos == std::string::npos) continue;
+                float R[9]{};
+                int n = 0;
+                for (size_t i = pos; i < text.size() && n < 9; ++i) {
+                    char* end = nullptr;
+                    float v = std::strtof(text.c_str() + i, &end);
+                    if (end == text.c_str() + i) continue;
+                    R[n++] = v;
+                    i = static_cast<size_t>(end - text.c_str()) - 1;
+                }
+                if (n == 9) {
+                    // 可选 axis_sign：[sx,sy,sz]，左/右反了就改 Y 为 -1（保持直立 gz≈-1）。
+                    float sign[3] = {1.f, 1.f, 1.f};
+                    auto sp = text.find("\"axis_sign\"");
+                    if (sp != std::string::npos) {
+                        sp = text.find('[', sp);
+                        int sn = 0;
+                        for (size_t i = sp; sp != std::string::npos && i < text.size() && sn < 3; ++i) {
+                            char* end = nullptr;
+                            float v = std::strtof(text.c_str() + i, &end);
+                            if (end == text.c_str() + i) continue;
+                            sign[sn++] = (v < 0.f) ? -1.f : 1.f;
+                            i = static_cast<size_t>(end - text.c_str()) - 1;
+                        }
+                    }
+                    for (int r = 0; r < 3; ++r)
+                        for (int c = 0; c < 3; ++c) R[r * 3 + c] *= sign[r];
+                    s->imu->set_mount(R);
+                    std::printf("IMU 安装阵已加载 %s（axis_sign %.0f %.0f %.0f）。\n", mp, sign[0], sign[1],
+                                sign[2]);
+                    mounted = true;
+                    break;
+                }
+            }
+            if (!mounted) std::printf("IMU 安装阵未找到，用单位阵。\n");
+            auto sample = s->imu->read_raw();
+            if (sample.ok) {
+                std::printf("IMU 当前重力 %+0.3f %+0.3f %+0.3f（卸力直立应约 0 0 -1；左侧着地 gy>0，右侧 gy<0）。\n",
+                            sample.gravity[0], sample.gravity[1], sample.gravity[2]);
+            }
             std::printf("IMU 已打开。自平衡默认关，驾驶中短按 Y 切换。\n");
         }
     }
