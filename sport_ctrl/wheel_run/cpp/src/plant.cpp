@@ -917,17 +917,19 @@ void recover_bus(State* s) {
         Lock lk(s->mu_cmd);
         s->roll_goal = {};
         s->getup_goal = {};
+        for (int id = 1; id <= 15; ++id) s->slot[id] = {};
     }
     s->roll_on.store(0);
     s->getup_on.store(0);
     s->balance_on.store(0);
     s->torque_off.store(1);
+    s->unload_hold.store(0);
     s->sample_mask.store(0);
     s->phase.store(PhWait);
+    // 停转只发一轮，避免 4×12 的 TX_STOP 把 PCAN TX 缓冲打爆。
     if (s->bus && s->bus->ok()) {
-        for (int round = 0; round < 4; ++round) {
-            for (int id = 1; id <= 12; ++id) s->bus->send_stop(id);
-        }
+        for (int id = 1; id <= 12; ++id) s->bus->send_stop(id);
+        ::usleep(20000);
     }
     s->bus.reset();
     // PCAN-USB 常出现口还 UP、但 RX 已卡死；强制 down/up 清掉。
@@ -976,6 +978,8 @@ void* can_thread(void* arg) {
     int rr_cmd = 1;
     uint64_t last_wheel_q = 0;
     uint64_t last_wheel_cmd = 0;
+    uint64_t last_stop_burst_ns = 0;
+    int stop_rounds_left = 0;
     constexpr uint64_t kWheelCmdPeriodNs = 100000000ull;  // 轮速最多 10 Hz，防止 PCAN 缓冲爆掉
     struct Track {
         float deg = 0;
@@ -1007,6 +1011,15 @@ void* can_thread(void* arg) {
             std::memcpy(slots, s->slot, sizeof(slots));
             getup_goal = s->getup_goal;
             roll_goal = s->roll_goal;
+        }
+        // 进入/离开停止：只允许短促停转脉冲，禁止每拍 12 路 TX_STOP 连发。
+        if (ph == PhStop) {
+            if (stop_rounds_left <= 0) {
+                stop_rounds_left = 2;
+                last_stop_burst_ns = 0;
+            }
+        } else {
+            stop_rounds_left = 0;
         }
         if (ph == PhWait) {
             ShowCmd show = copy_show(s);
@@ -1081,8 +1094,9 @@ void* can_thread(void* arg) {
             }
         }
         const bool skill = roll_goal.active || getup_goal.active;
+        const bool motion_phase = (ph == PhDrive || ph == PhSlew || ph == PhSettle || ph == PhHold);
         if (ph == PhDrive) s->torque_off.store(0);
-        bool wheels_quiet = ph == PhStop || (s->torque_off.load() != 0 && ph != PhDrive);
+        bool wheels_quiet = ph == PhStop || ph == PhWait || ph == PhBoot || (s->torque_off.load() != 0 && ph != PhDrive);
         auto send_wheel = [&](int id) {
             if (!(s->online & bit(id)) || wheels_quiet) return;
             const Slot& sl = slots[id];
@@ -1093,19 +1107,22 @@ void* can_thread(void* arg) {
             fail(s->bus->send_velocity(id, vel));
         };
         // 轮速指令封顶 10 Hz（左右各一帧），其余节拍留给身体位置和状态回包。
-        if (t0 - last_wheel_cmd >= kWheelCmdPeriodNs) {
+        // wait/stop 阶段不再刷轮速，避免总线空转占满。
+        if (motion_phase && !wheels_quiet && t0 - last_wheel_cmd >= kWheelCmdPeriodNs) {
             send_wheel(s->left_id);
             send_wheel(s->right_id);
             last_wheel_cmd = t0;
         }
+        // 只有真正在出力的运动阶段才查轮/身体状态；wait/stop 只保留采样口。
         const uint64_t wheel_q_period = 100000000ull;
-        if (t0 - last_wheel_q >= wheel_q_period) {
+        if (motion_phase && !wheels_quiet && t0 - last_wheel_q >= wheel_q_period) {
             if (s->online & bit(s->left_id)) fail(s->bus->send_status(s->left_id));
             if (s->online & bit(s->right_id)) fail(s->bus->send_status(s->right_id));
             last_wheel_q = t0;
         }
-        // 身体状态单独稀疏问：策略时每拍 3 路（约 15 Hz/关节），平时 1 路。绝不再用位置帧带 0x0E 灌回包。
-        int stat_budget = skill ? 3 : 1;
+        int stat_budget = 0;
+        if (ph == PhDrive) stat_budget = skill ? 2 : 1;
+        else if ((ph == PhSlew || ph == PhSettle || ph == PhHold) && !wheels_quiet) stat_budget = 1;
         for (int n = 0; n < 16 && stat_budget > 0; ++n) {
             int id = rr_stat;
             rr_stat = id % 15 + 1;
@@ -1115,16 +1132,18 @@ void* can_thread(void* arg) {
             }
         }
         uint32_t want = s->sample_mask.load();
-        int sample_budget = 2;
+        int sample_budget = want ? 2 : 0;
         for (int id = 1; id <= 15 && sample_budget > 0; ++id) {
             if (!(want & bit(id))) continue;
             fail(s->bus->send_status(id));
             --sample_budget;
         }
         ingest(s);
-        if (ph == PhStop) {
+        if (ph == PhStop && stop_rounds_left > 0 && t0 - last_stop_burst_ns >= 40000000ull) {
             for (int id = 1; id <= 15; ++id)
                 if (s->online & bit(id)) fail(s->bus->send_stop(id));
+            last_stop_burst_ns = t0;
+            --stop_rounds_left;
         }
         s->can_hb_ns.store(mono_ns(), std::memory_order_relaxed);
         s->can_us.store(static_cast<uint32_t>(mono_ns() - t0), std::memory_order_relaxed);
@@ -1162,7 +1181,8 @@ void* wd_thread(void* arg) {
             std::fprintf(stderr, "看门没有自己的 CAN 口：%s\n", bus.error().c_str());
             warned = true;
         }
-        bool watch = ph == PhWait || ph == PhSlew || ph == PhSettle || ph == PhDrive || ph == PhHold;
+        // 只在真实运动相关阶段盯链路；wait/hold 阶段电机回包本来就可能稀疏，容易误判触发重连。
+        bool watch = ph == PhSlew || ph == PhSettle || ph == PhDrive;
         static uint64_t last_rx = 0;
         static uint64_t rx_flat_since = 0;
         if (!watch || s->link_recover.load() != 0 || now < s->link_quiet_until_ns.load()) {
@@ -1180,8 +1200,8 @@ void* wd_thread(void* arg) {
                 rx_flat_since = 0;
             } else if (rx_flat_since == 0) {
                 rx_flat_since = now;
-            } else if (now - rx_flat_since >= (down ? 600000000ull : 3000000000ull)) {
-                // 口还 UP 时多等一会：翻滚高峰回包会短暂变稀，1.5s 误判会直接卸力僵住。
+            } else if (now - rx_flat_since >= (down ? 800000000ull : 6000000000ull)) {
+                // 口还 UP 时再放宽：翻滚/姿态过渡时回包会阶段性变稀，过早重连会造成“动作卡顿”。
                 rx_dead = true;
             }
             bool lost = down || rx_dead;
@@ -1189,7 +1209,7 @@ void* wd_thread(void* arg) {
                 lost_since = 0;
             } else if (lost_since == 0) {
                 lost_since = now;
-            } else if (now - lost_since >= (down ? 600000000ull : 1500000000ull)) {
+            } else if (now - lost_since >= (down ? 1000000000ull : 3000000000ull)) {
                 s->link_recover.store(1);
                 lost_since = 0;
                 rx_flat_since = 0;
@@ -1323,8 +1343,13 @@ bool release_torque(State* s) {
     s->unload_hold.store(0);
     s->torque_off.store(1);
     s->estop.store(1);
+    {
+        Lock lk(s->mu_cmd);
+        for (int id = 1; id <= 15; ++id) s->slot[id] = {};
+    }
+    // PhStop 只保留很短窗口，由 can_thread 发两轮停转脉冲，避免连发 TX_STOP。
     s->phase.store(PhStop);
-    if (!wait_for(s, 0.25)) return false;
+    if (!wait_for(s, 0.08)) return false;
     s->estop.store(0);
     s->phase.store(PhWait);
     std::printf("已卸力。长按 Y %.0f 秒再进入。再按一次 Ctrl+C 退出。\n", kYHoldS);
@@ -1676,7 +1701,7 @@ std::string setup_script_path(const std::string& config) {
 
 int bring_up_can(const std::string& iface, const std::string& config) {
     const std::string script = setup_script_path(config);
-    std::printf("%s 处于 DOWN，正在执行 %s。\n", iface.c_str(), script.c_str());
+    std::printf("强制重启 %s：执行 %s。\n", iface.c_str(), script.c_str());
     std::fflush(stdout);
     pid_t child = 0;
     char* argv[] = {const_cast<char*>(script.c_str()), const_cast<char*>(iface.c_str()), nullptr};
@@ -1884,10 +1909,20 @@ int run(const Args& args) {
         return 1;
     }
 
+    // 服务入口再强制关开一次 PCAN，清掉启动前残留缓冲；随后等 2 秒再扫、再发令。
+    std::printf("启动时强制关闭再打开 %s，然后等待 %.0f 秒。\n", args.iface.c_str(), kBootArmS);
+    bring_up_can(args.iface, args.config);
+    if (!wait_for(s, kBootArmS)) {
+        s->phase.store(PhExit);
+        if (up_pad) pthread_join(th_pad, nullptr);
+        return 0;
+    }
+
     while (g_sig == 0) {
         auto bus = std::make_unique<Bus>(args.iface);
         if (!bus->ok()) {
-            if (bus->error().find("处于 DOWN") != std::string::npos && bring_up_can(args.iface, args.config) == 0) {
+            if (bring_up_can(args.iface, args.config) == 0) {
+                if (!wait_for(s, 0.5)) break;
                 continue;
             }
             std::fprintf(stderr, "%s。继续等。\n", bus->error().c_str());
@@ -1922,7 +1957,7 @@ int run(const Args& args) {
     if (!args.no_balance) {
         s->imu = std::make_unique<imu::Lsm6>();
         if (!s->imu->open()) {
-            std::printf("IMU 没打开（/dev/i2c-2 @ 0x6B），自平衡/翻滚不可用。可断电重插后再试。\n");
+            std::printf("IMU 没打开（IIC0 GPIO44/45 @ 0x6B），自平衡/翻滚不可用。\n");
             s->imu.reset();
         } else {
             std::printf("IMU 已打开。自平衡默认关，驾驶中短按 Y 切换。\n");
@@ -1940,7 +1975,7 @@ int run(const Args& args) {
     }
     std::printf("驾驶和翻滚中摇杆、B 卸力保持有效。只有 CAN 口掉线才自动重连。\n");
     s->phase.store(PhWait);
-    // 扫完关节后总线还要喘口气；马上推轮速/翻滚容易把 PCAN-USB 冲挂。
+    // 启动时已强制重启 PCAN 并等过一轮；这里再留一个短窗口，避免扫完立刻推指令。
     s->cmd_ready_ns.store(mono_ns() + static_cast<uint64_t>(kBootArmS * 1e9f));
     if (s->imu) up_imu = start_thread(th_imu, imu_thread, s, "wheel-imu");
     up_body = start_thread(th_body, body_thread, s, "wheel-body");
@@ -1959,7 +1994,7 @@ int run(const Args& args) {
         if (s->fifo_can.load() < 0 || s->fifo_wheel.load() < 0) {
             std::printf("没有拿到 SCHED_FIFO。用 root 启动才能保证电机节拍不被日志和手柄抢走。\n");
         }
-        std::printf("上电后先等 %.0f 秒再给指令（Y / LT+上 / LB），等 PCAN 稳定。\n", kBootArmS);
+        std::printf("PCAN 已强制重启。再等 %.0f 秒后才接受 Y / LT+上 / LB。\n", kBootArmS);
     }
 
     bool announced = false;
@@ -1974,10 +2009,19 @@ int run(const Args& args) {
     int last_lean = 0;
     uint32_t last_edge_b = 0;
     uint32_t last_edge_y = 0;
+    double last_b_s = -1e9;
     bool was_connected = false;
     bool was_bogus = false;
     double next_print = 0;
     double next_log = 0;
+    auto take_b_edge = [&](const PadSnap& pad) -> bool {
+        if (pad.edge_b == last_edge_b) return false;
+        last_edge_b = pad.edge_b;
+        double now = mono_s();
+        if (now - last_b_s < kBCooldownS) return false;
+        last_b_s = now;
+        return true;
+    };
     // 策略主循环锁 50 Hz，避免 nanosleep(20ms) 叠加上次耗时掉到 ~43 Hz。
     constexpr uint64_t kPolicyPeriodNs = 20000000ull;
     timespec policy_next{};
@@ -2067,8 +2111,7 @@ int run(const Args& args) {
                 if (!start_slew()) announced = false;
                 continue;
             }
-            if (pad.edge_b != last_edge_b) {
-                last_edge_b = pad.edge_b;
+            if (take_b_edge(pad)) {
                 std::printf("B：再卸一次力。\n");
                 release_torque(s);
                 announced = false;
@@ -2095,16 +2138,14 @@ int run(const Args& args) {
                 announced = false;
                 continue;
             }
-            if (pad.edge_b != last_edge_b) {
-                last_edge_b = pad.edge_b;
+            if (take_b_edge(pad)) {
                 std::printf("再按 B：腿还没到卸力姿态，在当前位置卸力。\n");
                 release_torque(s);
                 announced = false;
                 continue;
             }
         } else if (ph == PhDrive) {
-            if (pad.edge_b != last_edge_b) {
-                last_edge_b = pad.edge_b;
+            if (take_b_edge(pad)) {
                 close_log();
                 if (s->roll_on.load() || s->getup_on.load()) {
                     std::printf("B：退出策略，立刻卸力。\n");

@@ -17,10 +17,10 @@ extern "C" {
 
 namespace imu {
 namespace {
-constexpr const char* kHwBuses[] = {"/dev/i2c-2", "/dev/i2c-1", "/dev/i2c-0"};
+constexpr const char* kHwBuses[] = {"/dev/i2c-0", "/dev/i2c-1", "/dev/i2c-2"};
 constexpr int kChip = 4;
-constexpr int kSda = 24;
-constexpr int kScl = 25;
+constexpr int kSda = 44;
+constexpr int kScl = 45;
 constexpr int kWho = 0x0F;
 constexpr int kWhoVal = 0x70;
 constexpr double kAccLsb = 0.000244;
@@ -143,9 +143,8 @@ bool Lsm6::configure() {
 
 bool Lsm6::open() {
     close();
-    // 实机 LSM6 在 /dev/i2c-2（QUP I2C0 / GPIO0·1）@ 0x6B。
-    // 禁止再 fallback 到 GPIO24/25 bitbang：会改 TLMM mux，把硬件 I2C 引脚打坏。
-    if (!open_hw()) return false;
+    // 当前实机接法：IIC0 GPIO44/45。硬件 i2c-0 可能超时，优先走 bitbang。
+    if (!open_bitbang() && !open_hw()) return false;
     if (!configure()) {
         close();
         return false;

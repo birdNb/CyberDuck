@@ -9,8 +9,9 @@ namespace wheel {
 constexpr double kTwoPi = 6.283185307179586;
 constexpr float kDeadzone = 0.12f;
 constexpr float kSpeedArmS = 3.f;
-constexpr float kBootArmS = 3.f;  // 上电扫完后再等一会，PCAN-USB 才稳
+constexpr float kBootArmS = 2.f;  // 强制重启 PCAN 后再等一会才发指令
 constexpr float kYHoldS = 1.f;
+constexpr float kBCooldownS = 0.6f;  // B 卸力防抖，避免边沿连触发把总线灌死
 constexpr float kRollRateDegS = 24.f;
 constexpr int kChaseLead = 1900;
 

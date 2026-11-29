@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""在 I2C6（GPIO_24 SDA / GPIO_25 SCL）上跑 LSM6DSV16X。
+"""在 IIC0（GPIO_44 SDA / GPIO_45 SCL）上跑 LSM6DSV16X。
 
 只打印策略推理需要的 IMU 观测（对齐 microduck duck-control obs）：
   gyro[3]     trunk 系角速度，rad/s
@@ -9,8 +9,8 @@
 接线（40 针排针）：
   VCC -> PIN_1  3.3V
   GND -> PIN_6  GND
-  SDA -> PIN_3  GPIO_24
-  SCL -> PIN_5  GPIO_25
+  SDA -> GPIO_44
+  SCL -> GPIO_45
 
 用法：
   python3 test_imu.py
@@ -51,7 +51,7 @@ def acquire_lock() -> int:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         os.close(fd)
-        raise I2CGpioError("GPIO 24/25 已被占用：请先 Ctrl+C 停掉正在跑的 test_imu.py")
+        raise I2CGpioError("GPIO 44/45 已被占用：请先 Ctrl+C 停掉正在跑的 test_imu.py")
     os.write(fd, f"{os.getpid()}\n".encode())
     return fd
 
