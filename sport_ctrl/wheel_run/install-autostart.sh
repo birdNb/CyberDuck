@@ -1,8 +1,8 @@
 #!/bin/bash
 # 安装轮行驾驶开机自启。已有手动运行的进程时不重复拉起。
 set -euo pipefail
-DIR="$(cd "$(dirname "$0")" && pwd)"
-ROOT="/home/aidlux/cyberDuck"
+DIR="$(cd "$(dirname "$0")" && pwd -P)"
+ROOT="$(cd "${DIR}/../.." && pwd -P)"
 UNIT_DST="/etc/systemd/system/wheel-drive.service"
 
 if [[ "${EUID}" -ne 0 ]]; then
@@ -19,7 +19,10 @@ fi
 
 chmod 755 "${DIR}/wheel-drive-boot.sh"
 chmod 755 "${ROOT}/build-wheel/sport_ctrl/wheel_run/cpp/wheel_drive" || true
-install -m 644 "${DIR}/wheel-drive.service" "${UNIT_DST}"
+# 单元里的仓库路径按本次安装的真实目录写，避免软链接名和旧仓库名对不上。
+sed -e "s|/home/aidlux/cyberDuck|${ROOT}|g" -e "s|/home/aidlux/microDuckPro|${ROOT}|g" \
+  "${DIR}/wheel-drive.service" >"${UNIT_DST}"
+chmod 644 "${UNIT_DST}"
 systemctl daemon-reload
 systemctl enable wheel-drive.service
 

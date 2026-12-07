@@ -36,16 +36,16 @@ servos:
     center_deg: 180.0
     center_raw: 2048
     # 现有关节限位约 ±25°。0~4096 对应 0~360°。
-    min_deg: 155.0
-    max_deg: 205.0
+    min_deg: 168.1
+    max_deg: 191.9
     direction: 1
   neck_yaw:
     id: 13
     center_deg: 180.0
     center_raw: 2144
     # ±45°。2144 为 0°，±45° 对应 1632~2656。
-    min_deg: 135.0
-    max_deg: 225.0
+    min_deg: 10.0
+    max_deg: 350.0
     direction: 1
   mouth:
     id: 15
@@ -53,6 +53,6 @@ servos:
     # 闭嘴实测原始值。最大张嘴 30°（180→210），方向与原始值增大相反。0~4096 对应 0~360°。
     center_raw: 1001
     min_deg: 180.0
-    max_deg: 210.0
+    max_deg: 193.2
     direction: -1
 

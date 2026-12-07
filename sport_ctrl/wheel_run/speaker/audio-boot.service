@@ -1,0 +1,18 @@
+[Unit]
+Description=cyberDuck audio (PipeWire for aidlux)
+After=multi-user.target sound.target
+Before=wheel-drive.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=root
+Group=root
+ExecStart=@AUDIO_BOOT_SH@
+TimeoutStartSec=90
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=audio-boot
+
+[Install]
+WantedBy=multi-user.target

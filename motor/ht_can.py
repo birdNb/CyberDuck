@@ -245,6 +245,12 @@ class SocketCan:
             SOL_CAN_RAW, CAN_RAW_RECV_OWN_MSGS, struct.pack("i", 1 if recv_own else 0)
         )
         self.sock.bind((iface,))
+        try:
+            # 大缓冲，减少高速发送时的 ENOBUFS（PCAN-USB + 12 电机）。
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2 * 1024 * 1024)
+        except OSError:
+            pass
         self.sock.setblocking(False)
 
     def close(self) -> None:
@@ -269,13 +275,17 @@ class SocketCan:
             cid |= CAN_EFF_FLAG
         frame = struct.pack(CAN_FRAME_FMT, cid, min(len(data), 8), payload)
         n = self._send_frame(frame)
-        if n is None:
-            self._drop_pending()
+        # ENOBUFS 时【绝不】再 flush_rx —— 那会把已到达的状态回包一起丢掉。
+        # 改为极短重试；仍满则报错，让上层降速/稀疏化（反馈得以保留）。
+        retries = 0
+        while n is None and retries < 4:
+            time.sleep(0.0005)
             n = self._send_frame(frame)
+            retries += 1
         if n is None:
             raise OSError(
                 105,
-                "CAN 发送缓冲满。位置保持时刷新太密，或总线暂时发不出去。",
+                "CAN 发送缓冲满（未清 RX；请降速/稀疏化或增大 SO_SNDBUF）。",
             )
         if n != CAN_FRAME_SIZE:
             raise OSError(f"CAN 发送不完整: {n}/{CAN_FRAME_SIZE}")

@@ -727,13 +727,14 @@ class LedRing:
         # 默认彗星：力矩模式在静止时只有约 5% 亮度，看起来像「没灯效」。
         cmd = [
             "/usr/bin/python3", "-u", str(script),
-            "--remote", "--fifo", str(self.fifo), "--effect", "battery",
+            "--remote", "--fifo", str(self.fifo), "--effect", "comet",
             "--brightness", "48",
             "--no-sudo", "--chip", "4", "--line", "57",
         ]
         if os.geteuid() != 0:
-            cmd = ["sudo", "-E", *cmd]
-            print("灯环要 root。若出现密码提示，请在站立前输入。")
+            # aidlux 已配置 NOPASSWD，-n 避免开机或手动启动时停在密码提示。
+            cmd = ["sudo", "-n", "-E", *cmd]
+            print("灯环要 root，使用免密 sudo 启动。")
         try:
             self.proc = subprocess.Popen(
                 cmd,
@@ -768,12 +769,12 @@ class LedRing:
                 except OSError as exc:
                     print(f"灯环命令管道打不开：{exc}")
                 self.index = next(
-                    i for i, (key, _label) in enumerate(self.ORDER) if key == "battery"
+                    i for i, (key, _label) in enumerate(self.ORDER) if key == "comet"
                 )
                 self.label = self.ORDER[self.index][1]
                 self._bright = 48
                 self._batt_pct = -1.0
-                print("灯环已接通，当前剩余电量灯效（亮度 48）。手柄 X 切换灯效。")
+                print("灯环已接通，当前彗星灯效（亮度 48）。手柄 X 切换灯效。")
                 return
             if line:
                 print(line)

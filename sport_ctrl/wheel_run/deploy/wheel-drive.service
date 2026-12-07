@@ -1,0 +1,28 @@
+[Unit]
+Description=cyberDuck wheel drive
+After=multi-user.target audio-boot.service
+Wants=audio-boot.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=@COMMON@
+Environment=PYTHONUNBUFFERED=1
+Environment=CYBERDUCK_ROBOT=cyberduck-v2
+Environment=CYBERDUCK_COMMON=@COMMON@
+# 北通 A2P3A 左手下方指键 M1 → js 按钮号；按住开激光，松开关。
+Environment=WHEEL_LASER_BTN=15
+ExecStart=@BOOT_SH@
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=45
+KillSignal=SIGTERM
+KillMode=mixed
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=wheel-drive
+
+[Install]
+WantedBy=multi-user.target

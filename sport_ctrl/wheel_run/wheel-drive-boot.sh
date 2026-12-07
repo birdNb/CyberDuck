@@ -2,7 +2,9 @@
 # 每次启动都强制关闭再打开 PCAN，清掉 USB 侧残留缓冲。
 # 程序起来后仍卸力，要长按 Y 才上力矩。
 set -u
-ROOT="/home/aidlux/cyberDuck"
+# 跟随脚本真实位置，cyberDuck 软链接和 microDuckPro 本体都能开机找到。
+HERE="$(cd "$(dirname "$0")" && pwd -P)"
+ROOT="$(cd "${HERE}/../.." && pwd -P)"
 MOTOR="${ROOT}/motor"
 IFACE="can0"
 BIN="${ROOT}/build-wheel/sport_ctrl/wheel_run/cpp/wheel_drive"

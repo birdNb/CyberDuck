@@ -75,8 +75,8 @@ def load_lib() -> ctypes.CDLL:
 def maybe_rerun_as_root() -> None:
     if os.geteuid() == 0 or os.environ.get("INVOCATION_ID"):
         return
-    print("WS2812 需要直接操作 PIN_22，正在用 sudo 重新启动…")
-    os.execvp("sudo", ["sudo", "-E", sys.executable, os.path.abspath(__file__), *sys.argv[1:]])
+    print("WS2812 需要直接操作 PIN_22，正在用免密 sudo 重新启动…")
+    os.execvp("sudo", ["sudo", "-n", "-E", sys.executable, os.path.abspath(__file__), *sys.argv[1:]])
 
 
 def hsv_to_grb(h: float, s: float, v: float) -> Tuple[int, int, int]:

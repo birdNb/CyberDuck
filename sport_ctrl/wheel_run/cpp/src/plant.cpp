@@ -978,6 +978,101 @@ void recover_bus(State* s) {
     std::fprintf(stderr, "这次没接上，五秒后再试。\n");
 }
 
+
+// ---------------------------------------------------------------------------
+// 位置保持防堵转（yaw 5/10 这类"够不到就别硬顶"的关节）
+//   1) 3 度死区：保持阶段若目标与实测相差 < 3 度，直接把目标设成实测角度，
+//      消掉常驻位置误差，电机内部环路不再持续出扭矩；
+//   2) 堵转判定：目标相差 >= 3 度但实测 0.9 s 没动 -> 认为堵住；
+//   3) 堵转后：扭矩上限降到 35%，并按 0.4 s 通 / 0.6 s 断的占空比输出，
+//      断开段目标=当前角度、扭矩 10%，只做阻尼不顶。
+// 只作用于身体关节（轮子不走这里）。
+// ---------------------------------------------------------------------------
+namespace {
+
+struct HoldGuard {
+    float last_fb = 0.f;
+    uint64_t last_move_ns = 0;
+    uint64_t stall_since_ns = 0;
+    bool stalled = false;
+    bool announced = false;
+};
+
+constexpr float kHoldDeadbandRad = 3.0f * 3.14159265358979f / 180.f;
+constexpr float kStallEpsRad = 0.5f * 3.14159265358979f / 180.f;
+constexpr uint64_t kStallNs = 900ull * 1000000ull;
+constexpr float kStallTorqueScale = 0.35f;
+constexpr float kStallHoldTorqueScale = 0.10f;
+constexpr uint64_t kPulsePeriodNs = 1000000000ull;
+constexpr uint64_t kPulseOnNs = 400000000ull;
+
+HoldGuard g_hold[16];
+
+}  // namespace
+
+bool send_body_position(State* s, int id, float target_rad, float vel, float tq, bool holding) {
+    if (id < 1 || id > 15) return false;
+    Feedback fb;
+    {
+        Lock lk(s->mu_fb);
+        fb = s->fb[id];
+    }
+    const uint64_t now = mono_ns();
+    const bool fresh = fb.t_rx_ns != 0 && now - fb.t_rx_ns < 300000000ull;
+    HoldGuard& g = g_hold[id];
+
+    float cmd = target_rad;
+    float cmd_tq = tq;
+
+    if (!fresh) return s->bus->send_position(id, pos_to_int(cmd), vel, cmd_tq);
+
+    if (g.last_move_ns == 0) {
+        g.last_move_ns = now;
+        g.last_fb = fb.position;
+    }
+    if (std::fabs(fb.position - g.last_fb) > kStallEpsRad) {
+        g.last_fb = fb.position;
+        g.last_move_ns = now;
+        if (g.stalled) {
+            std::printf("关节 %d 已脱离堵转，恢复正常力矩。\n", id);
+        }
+        g.stalled = false;
+        g.stall_since_ns = 0;
+        g.announced = false;
+    }
+
+    const float err = target_rad - fb.position;
+
+    if (holding && std::fabs(err) < kHoldDeadbandRad) {
+        // 3 度以内：不追，直接把目标放在当前角度
+        g.stalled = false;
+        g.stall_since_ns = 0;
+        g.announced = false;
+        return s->bus->send_position(id, pos_to_int(fb.position), vel, cmd_tq);
+    }
+
+    if (std::fabs(err) >= kHoldDeadbandRad && now - g.last_move_ns > kStallNs) {
+        if (!g.stalled) {
+            g.stalled = true;
+            g.stall_since_ns = now;
+        }
+        if (!g.announced) {
+            g.announced = true;
+            std::printf("关节 %d 堵转保护：目标差 %.1f 度但 0.9 s 没动，降扭并间断输出。\n", id,
+                        static_cast<double>(err * 57.29577951308232f));
+        }
+        const uint64_t phase = (now - g.stall_since_ns) % kPulsePeriodNs;
+        if (phase > kPulseOnNs) {
+            cmd = fb.position;
+            cmd_tq = tq * kStallHoldTorqueScale;
+        } else {
+            cmd_tq = tq * kStallTorqueScale;
+        }
+    }
+
+    return s->bus->send_position(id, pos_to_int(cmd), vel, cmd_tq);
+}
+
 void* can_thread(void* arg) {
     auto* s = static_cast<State*>(arg);
     s->fifo_can.store(set_fifo(60) ? 1 : -1);
@@ -1074,7 +1169,7 @@ void* can_thread(void* arg) {
             for (int id = 1; id <= 15; ++id) {
                 if (!(s->online & bit(id)) || is_wheel(id) || slots[id].kind != 1) continue;
                 float deg = rad2deg(slots[id].pos);
-                if (s->bus->send_position(id, pos_to_int(slots[id].pos), slots[id].vel, slots[id].tq)) {
+                if (send_body_position(s, id, slots[id].pos, slots[id].vel, slots[id].tq, ph != PhSlew)) {
                     track[id].deg = deg;
                     track[id].ns = t0;
                     track[id].valid = true;
@@ -1093,7 +1188,7 @@ void* can_thread(void* arg) {
                 bool due = !track[id].valid || std::fabs(deg - track[id].deg) >= 0.05f ||
                            t0 - track[id].ns >= 100000000ull;
                 if (!due) continue;
-                if (s->bus->send_position(id, pos_to_int(slots[id].pos), slots[id].vel, slots[id].tq)) {
+                if (send_body_position(s, id, slots[id].pos, slots[id].vel, slots[id].tq, ph != PhSlew)) {
                     track[id].deg = deg;
                     track[id].ns = t0;
                     track[id].valid = true;
@@ -1976,6 +2071,11 @@ int run(const Args& args) {
         uint32_t found = scan_bus(*bus, s->cfg.start_id, s->cfg.end_id, found_fb);
         s->online = found;
         if (!pose_ready(*s)) {
+            // 关节不齐时先给在线关节卸力：个别电机固件上电自带位置模式（例如 11 号），
+            // 不补 STOP 会一直顶住发热。
+            for (int id = 1; id <= 15; ++id) {
+                if (found & bit(id)) bus->send_stop(id);
+            }
             std::fprintf(stderr, "关节还没齐（在线 %s）。\n", mask_text(found).c_str());
             if (!wait_for(s, 0.8)) break;
             continue;

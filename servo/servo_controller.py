@@ -99,6 +99,28 @@ class ServoController:
             raw[name] = self.set_angle(name, angle, **kwargs)
         return raw
 
+    def configure(
+        self,
+        name: str,
+        *,
+        speed: int = 0,
+        acceleration: int = 0,
+        torque_limit: int | None = None,
+    ) -> None:
+        """一次性写入常量寄存器(不含目标位置)，避免高频环每拍重复写。"""
+        cfg = self.configs[name]
+        if torque_limit is not None:
+            self.bus.write_u16(cfg.servo_id, ADDR_TORQUE_LIMIT, max(0, min(1000, torque_limit)))
+        self.bus.write_u8(cfg.servo_id, ADDR_ACCELERATION, max(0, min(254, acceleration)))
+        self.bus.write(cfg.servo_id, ADDR_GOAL_SPEED, signed_value(speed))
+
+    def set_goal_only(self, name: str, angle_deg: float) -> int:
+        """只写目标位置(不重写 speed/accel/torque)，用于高频控制环。"""
+        cfg = self.configs[name]
+        raw = self.angle_to_raw(angle_deg, cfg)
+        self.bus.write_u16(cfg.servo_id, ADDR_GOAL_POSITION, raw)
+        return raw
+
     def torque(self, name: str, enabled: bool) -> None:
         self.bus.write_u8(self.configs[name].servo_id, ADDR_TORQUE_ENABLE, 1 if enabled else 0)
 
