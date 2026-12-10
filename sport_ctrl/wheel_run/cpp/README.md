@@ -1,6 +1,6 @@
 # 轮行（C++）
 
-站立后用手柄开轮子。电机指令只从本程序的 CAN 线程发出。头部张望、嘴、灯环、音量、倒地起身和前左翻滚用原来的 Python 实现，跟在旁边跑，把关节角交回这条 CAN 线程。
+站立后用手柄开轮子。电机指令只从本程序的 CAN 线程发出，使用 `motor/cpp` 的经典 CAN 驱动。头部张望、嘴、灯环、音量、倒地起身和前左翻滚用原来的 Python 实现，跟在旁边跑，把关节角交回这条 CAN 线程。
 
 不要和 `sport_ctrl/wheel_run/wheel_drive.py` 同时开。两套程序会抢 `can0`。
 
@@ -11,12 +11,12 @@
 ```bash
 cmake -S /home/aidlux/cyberDuck -B /home/aidlux/cyberDuck/build-wheel
 cmake --build /home/aidlux/cyberDuck/build-wheel --target wheel_drive
-sudo /home/aidlux/cyberDuck/build-wheel/sport_ctrl/wheel_run/cpp/wheel_drive
+sudo env CYBERDUCK_IMU_BUS=iic0 /home/aidlux/cyberDuck/build-wheel/sport_ctrl/wheel_run/cpp/wheel_drive
 ```
 
 需要 root，实时线程才能用 `SCHED_FIFO`。`can0` 如果是 DOWN，程序会自己执行 `motor/setup_can0.sh` 把它拉起来。
 
-开机由 `wheel-drive.service` 拉起，先重试 `motor/setup_can0.sh`，再运行上面的程序。查看和停止：
+开机由本目录上一级的 `wheel-drive.service` 拉起，服务选择 IIC0（GPIO44 SDA、GPIO45 SCL）。启动时先重试 `motor/setup_can0.sh`，再运行轮行程序。安装或更新服务见 `sport_ctrl/wheel_run/README_安装说明.txt`。查看和停止：
 
 ```bash
 systemctl status wheel-drive
@@ -34,7 +34,7 @@ sudo systemctl stop wheel-drive
 
 ```bash
 sudo /home/aidlux/cyberDuck/build-wheel/sport_ctrl/wheel_run/cpp/wheel_drive --vmax 10 --no-balance
-sudo /home/aidlux/cyberDuck/build-wheel/sport_ctrl/wheel_run/cpp/wheel_drive --swap-wheels
+sudo env CYBERDUCK_IMU_BUS=iic0 /home/aidlux/cyberDuck/build-wheel/sport_ctrl/wheel_run/cpp/wheel_drive --swap-wheels
 ```
 
 `--help` 能列出全部参数。姿态文件默认是 `sport_ctrl/pose_contrl/pose_config.yaml`。

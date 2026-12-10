@@ -13,14 +13,13 @@ extern "C" {
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace imu {
 namespace {
-constexpr const char* kHwBuses[] = {"/dev/i2c-0", "/dev/i2c-1", "/dev/i2c-2"};
 constexpr int kChip = 4;
-constexpr int kSda = 44;
-constexpr int kScl = 45;
 constexpr int kWho = 0x0F;
 constexpr int kWhoVal = 0x70;
 constexpr double kAccLsb = 0.000244;
@@ -82,31 +81,24 @@ bool Lsm6::read_regs(int reg, uint8_t* out, int n) {
     return i2c_gpio_xfer(static_cast<uint8_t>(addr_), &w, 1, out, n) == 0;
 }
 
-bool Lsm6::open_hw() {
-    for (const char* path : kHwBuses) {
-        int fd = ::open(path, O_RDWR | O_CLOEXEC);
-        if (fd < 0) continue;
-        hw_fd_ = fd;
-        bitbang_ = false;
+bool Lsm6::open_hw(const char* path) {
+    hw_fd_ = ::open(path, O_RDWR | O_CLOEXEC);
+    if (hw_fd_ < 0) return false;
+    for (int addr = 0x6B; addr >= 0x6A; --addr) {
+        addr_ = addr;
         uint8_t who = 0;
-        bool found = false;
-        for (int addr = 0x6B; addr >= 0x6A; --addr) {
-            addr_ = addr;
-            if (read_regs(kWho, &who, 1) && who == kWhoVal) {
-                found = true;
-                break;
-            }
-        }
-        if (found) return true;
-        ::close(fd);
-        hw_fd_ = -1;
+        if (read_regs(kWho, &who, 1) && who == kWhoVal) return true;
     }
+    ::close(hw_fd_);
+    hw_fd_ = -1;
     return false;
 }
 
-bool Lsm6::open_bitbang() {
-    // 板子上 I2C6（GPIO24/25）通常已挂到硬件控制器；bitbang 仅作兜底。
-    if (i2c_gpio_open(kChip, kSda, kScl, 0) != 0) return false;
+bool Lsm6::open_bitbang(int sda, int scl) {
+    if (i2c_gpio_open(kChip, sda, scl, 0) != 0) {
+        std::fprintf(stderr, "IMU GPIO I2C（SDA=%d SCL=%d）打开失败：%s\n", sda, scl, i2c_gpio_error());
+        return false;
+    }
     bitbang_ = true;
     hw_fd_ = -1;
     uint8_t who = 0;
@@ -119,6 +111,7 @@ bool Lsm6::open_bitbang() {
         }
     }
     if (!found) {
+        std::fprintf(stderr, "IMU GPIO I2C：0x6A/0x6B 未读到 WHO_AM_I=0x70。\n");
         i2c_gpio_close();
         bitbang_ = false;
         return false;
@@ -143,13 +136,32 @@ bool Lsm6::configure() {
 
 bool Lsm6::open() {
     close();
-    // 当前实机接法：IIC0 GPIO44/45。硬件 i2c-0 可能超时，优先走 bitbang。
-    if (!open_bitbang() && !open_hw()) return false;
+    const char* bus = std::getenv("CYBERDUCK_IMU_BUS");
+    const bool iic0 = bus && std::strcmp(bus, "iic0") == 0;
+    if (bus && *bus && !iic0 && std::strcmp(bus, "iic6") != 0) {
+        std::fprintf(stderr, "IMU：CYBERDUCK_IMU_BUS 只接受 iic6 或 iic0。\n");
+        return false;
+    }
+    const char* path = iic0 ? "/dev/i2c-0" : "/dev/i2c-6";
+    const int sda = iic0 ? 44 : 24;
+    const int scl = iic0 ? 45 : 25;
+    // 硬件 I²C 不可用时，只尝试所选接口对应的 GPIO。
+    if (!open_hw(path) && !open_bitbang(sda, scl)) {
+        std::fprintf(stderr, "IMU：%s / GPIO%d,%d 未找到 LSM6DSV16X。\n", path, sda, scl);
+        return false;
+    }
     if (!configure()) {
+        std::fprintf(stderr, "IMU：LSM6DSV16X @ 0x%02X 初始化失败。\n", addr_);
         close();
         return false;
     }
     opened_ = true;
+    if (bitbang_) {
+        std::printf("IMU：LSM6DSV16X @ 0x%02X，%s GPIO%d (SDA) / GPIO%d (SCL)。\n",
+                    addr_, iic0 ? "IIC0" : "IIC6", sda, scl);
+    } else {
+        std::printf("IMU：LSM6DSV16X @ 0x%02X，%s。\n", addr_, path);
+    }
     return true;
 }
 

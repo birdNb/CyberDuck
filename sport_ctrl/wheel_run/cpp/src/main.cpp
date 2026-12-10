@@ -2,10 +2,12 @@
 #include "wheel/math.hpp"
 #include "wheel/plant.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <string>
 
 namespace {
@@ -34,7 +36,7 @@ void usage() {
         << "  --no-wait-y         扫描后立刻进入姿态\n"
         << "  --can-log           记录混合轮速/位置 CAN 报文到 logs/can_mix_*.csv（默认开）\n"
         << "  --no-can-log        关闭报文记录\n"
-        << "  --self-test         只检查换算、摇杆和姿态文件，不打开电机\n";
+        << "  --self-test         检查 CAN 报文、摇杆和姿态文件，不打开电机\n";
 }
 
 bool take_float(int& i, int argc, char** argv, float& dst) {
@@ -59,6 +61,37 @@ int self_test(const std::string& config_path) {
     expect(pos_to_int(0) == 0, "位置零点");
     expect(tqe_to_int(1.0) == 100, "1 N·m");
     expect(vel_to_int(0) == 0, "速度零点");
+    namespace ht = motor::ht;
+    auto matches = [](const ht::Payload& packet, const auto& bytes) {
+        return packet.dlc == sizeof(bytes) && std::equal(packet.data, packet.data + packet.dlc, bytes);
+    };
+    const uint8_t expected_pos[] = {0x1F, 0x00, 0x3C, 0xF6, 0xA0, 0x0F, 0xC8, 0x00};
+    const uint8_t expected_vel[] = {0x1C, 0x00, 0x60, 0xF0};
+    const uint8_t expected_stop[] = {0x01, 0x00};
+    const uint8_t expected_query[] = {0x00, 0x0E};
+    const uint8_t expected_voltage[] = {0x00, 0x0F};
+    expect(matches(ht::position_command(-2500, ht::kTwoPi, 2.0), expected_pos), "位速矩报文");
+    expect(matches(ht::velocity_command(-ht::kTwoPi), expected_vel), "负轮速报文");
+    expect(matches(ht::stop_command(), expected_stop), "停止报文");
+    expect(matches(ht::status_query(), expected_query), "状态查询报文");
+    expect(matches(ht::voltage_query(), expected_voltage), "电压查询报文");
+    expect(ht::command_arbitration_id(6) == 0x18006 && ht::command_arbitration_id(128) == 0 &&
+               ht::reply_motor_id(0x10C00) == 12 && ht::reply_motor_id(0x18006) == 0,
+           "经典 CAN 仲裁 ID");
+    expect(ht::velocity_command(std::numeric_limits<double>::quiet_NaN()).dlc == 0, "拒绝非有限轮速");
+    const uint8_t status_reply[] = {0x0E, 0x04, 0x3C, 0xF6, 0x60, 0xF0, 0x06, 0xFF};
+    const uint8_t voltage_reply[] = {0x0F, 0xD8, 0x00, 0x80, 0x01, 0x00, 0x00};
+    ht::Feedback feedback;
+    const auto status = ht::decode_feedback(feedback, status_reply, sizeof(status_reply), 10);
+    expect(status.position && feedback.raw_pos == -2500 && near(feedback.velocity, -ht::kTwoPi) &&
+               near(feedback.torque, -2.5f) && feedback.fault == 4 && feedback.t_pos_ns == 10,
+           "电机状态回包解码");
+    const auto volts = ht::decode_feedback(feedback, voltage_reply, sizeof(voltage_reply), 20);
+    expect(volts.any && !volts.position && near(feedback.voltage, 21.6f) &&
+               feedback.t_rx_ns == 20 && feedback.t_pos_ns == 10,
+           "母线电压回包不刷新位置");
+    expect(!ht::decode_feedback(feedback, status_reply, 7, 30).any && feedback.t_rx_ns == 20,
+           "截断回包不刷新反馈");
     expect(near(deadzone(0.12f), 0.f) && near(deadzone(1.f), 1.f), "死区");
     expect(near(smootherstep(0.f), 0.f) && near(smootherstep(1.f), 1.f) && near(smootherstep(0.5f), 0.5f),
            "平滑插值");

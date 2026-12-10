@@ -26,7 +26,9 @@ chmod 644 "${UNIT_DST}"
 systemctl daemon-reload
 systemctl enable wheel-drive.service
 
-if pgrep -f 'wheel_run/(wheel_drive\.py|cpp/wheel_drive)|/wheel_drive --' >/dev/null 2>&1; then
+if systemctl is-active --quiet wheel-drive.service; then
+  echo "轮行服务正在运行；执行 sudo systemctl restart wheel-drive.service 应用新配置。"
+elif pgrep -f 'wheel_run/(wheel_drive\.py|cpp/wheel_drive)|/wheel_drive --' >/dev/null 2>&1; then
   echo "已有手动运行的驾驶程序，这次只设置开机自启，不重复拉起。"
 else
   systemctl start wheel-drive.service

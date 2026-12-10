@@ -1,10 +1,11 @@
 /*
- * 用户态开漏 I2C：Radxa Dragon Q6A GPIO_24 / GPIO_25
- * （40 针 PIN_3 = I2C6_SDA，PIN_5 = I2C6_SCL）
+ * 用户态开漏 I2C；引脚由调用者传入（本机 IMU：PIN_3 / PIN_5）。
  *
  * 优先 gpiochip 开漏；若总线被拉死（无上拉），再 mmap TLMM 打开内部上拉。
  */
 #define _GNU_SOURCE
+#include "i2c_gpio.h"
+
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/gpio.h>
@@ -234,7 +235,7 @@ static int read_byte(int ack) {
 static int request_lines(int chip, int sda, int scl, uint64_t flags) {
     char path[64];
     snprintf(path, sizeof(path), "/dev/gpiochip%d", chip);
-    chip_fd = open(path, O_RDONLY);
+    chip_fd = open(path, O_RDONLY | O_CLOEXEC);
     if (chip_fd < 0) {
         set_err("open gpiochip");
         return -1;
@@ -246,20 +247,25 @@ static int request_lines(int chip, int sda, int scl, uint64_t flags) {
     req.offsets[SCL_IDX] = (uint32_t)scl;
     req.num_lines = 2;
     req.config.flags = flags;
-    strncpy(req.consumer, "imu-i2c6", sizeof(req.consumer) - 1);
+    snprintf(req.consumer, sizeof(req.consumer), "imu-i2c-%d-%d", sda, scl);
 
     if (ioctl(chip_fd, GPIO_V2_GET_LINE_IOCTL, &req) < 0) {
-        set_err("request GPIO 24/25");
+        set_err("request I2C GPIO lines");
         close(chip_fd);
         chip_fd = -1;
         return -1;
     }
     line_fd = req.fd;
+    if (fcntl(line_fd, F_SETFD, FD_CLOEXEC) < 0) {
+        set_err("set close-on-exec on I2C GPIO lines");
+        i2c_gpio_close();
+        return -1;
+    }
     return 0;
 }
 
 static int map_tlmm(int sda, int scl) {
-    mem_fd = open("/dev/mem", O_RDWR | O_SYNC);
+    mem_fd = open("/dev/mem", O_RDWR | O_SYNC | O_CLOEXEC);
     if (mem_fd < 0) {
         set_err("open /dev/mem（内部上拉需要 root）");
         return -1;
@@ -305,22 +311,35 @@ int i2c_gpio_open(int chip, int sda, int scl, int use_internal_pullup) {
     }
 
     if (gpio_drive(SDA_IDX, 1) != 0 || gpio_drive(SCL_IDX, 1) != 0)
-        return -1;
+        goto fail;
     /* 有 /dev/mem 时用 TLMM 直接翻转，固件下载会快很多 */
     if (map_tlmm(sda, scl) == 0)
         errbuf[0] = 0;
     else if (use_internal_pullup)
-        return -1;
+        goto fail;
     else
         errbuf[0] = 0;
     i2c_delay();
-    if (read_sda() == 0 || read_scl() == 0) {
+    int sda_level = read_sda();
+    int scl_level = read_scl();
+    if (sda_level == 0 && scl_level == 1) {
+        // A slave interrupted mid-transfer can hold SDA low until it sees clocks and STOP.
+        i2c_gpio_recover();
+        sda_level = read_sda();
+        scl_level = read_scl();
+    }
+    if (sda_level != 1 || scl_level != 1) {
         snprintf(errbuf, sizeof(errbuf),
                  "SDA/SCL 空闲不为高（SDA=%d SCL=%d）。检查 3.3V、GND 和上拉",
-                 read_sda(), read_scl());
-        return -1;
+                 sda_level, scl_level);
+        goto fail;
     }
+    errbuf[0] = 0;
     return 0;
+
+fail:
+    i2c_gpio_close();
+    return -1;
 }
 
 void i2c_gpio_close(void) {

@@ -14,8 +14,9 @@ SRC = os.path.join(DIR, "i2c_gpio.c")
 SO = os.path.join(DIR, "i2c_gpio.so")
 
 GPIO_CHIP = 4
-SDA_LINE = 44  # IIC0 SDA
-SCL_LINE = 45  # IIC0 SCL
+IMU_BUS = os.environ.get("CYBERDUCK_IMU_BUS") or "iic6"
+_IMU_PINS = {"iic6": (24, 25), "iic0": (44, 45)}
+SDA_LINE, SCL_LINE = _IMU_PINS.get(IMU_BUS, (None, None))
 
 WHO_AM_I = 0x0F
 WHO_AM_I_VAL = 0x70
@@ -215,6 +216,8 @@ class LSM6DSV16X:
 
 
 def open_bus(lib: ctypes.CDLL, pullup: bool) -> None:
+    if SDA_LINE is None or SCL_LINE is None:
+        raise I2CGpioError("CYBERDUCK_IMU_BUS 只接受 iic6 或 iic0。")
     if lib.i2c_gpio_open(GPIO_CHIP, SDA_LINE, SCL_LINE, 1 if pullup else 0) != 0:
         raw = lib.i2c_gpio_error() or b"unknown"
         raise I2CGpioError(raw.decode("utf-8", "replace"))

@@ -1,26 +1,17 @@
-﻿板端自启动修复（离线拷贝）
+﻿板端轮行服务安装
 
-【拷到板子上的位置】
-把本目录里的文件覆盖到仓库对应路径：
+在仓库根目录执行：
 
-1) deploy/*  →  .../01-software-driver/common/control/cyberduck-v2/deploy/
-   - wheel-drive.service
-   - wheel-drive-boot.sh
-   - install-autostart.sh
+cmake -S . -B build-wheel
+cmake --build build-wheel --target wheel_drive
+sudo ./sport_ctrl/wheel_run/install-autostart.sh
 
-2) speaker/* →  .../01-software-driver/common/apps/speaker/
-   - audio-boot.service
-   - audio-boot.sh
-   - install-audio-boot.sh
+已有轮行服务时，安装后用 sudo systemctl restart wheel-drive.service 应用配置；
+若有手动运行的轮行程序，先退出它，避免两个进程同时控制 can0。
 
-【在板子上执行】
-cd .../01-software-driver/common/control/cyberduck-v2/deploy
-chmod +x install-autostart.sh wheel-drive-boot.sh
-chmod +x ../../../apps/speaker/install-audio-boot.sh ../../../apps/speaker/audio-boot.sh
-sudo ./install-autostart.sh
-sudo systemctl status wheel-drive --no-pager
-journalctl -u wheel-drive -b --no-pager | tail -n 80
+服务从本目录的 wheel-drive-boot.sh 启动，音频安装脚本位于仓库根目录 speaker/。
+IMU 接 IIC0：GPIO44（SDA / PIN_3）、GPIO45（SCL / PIN_5）。
+启动后默认卸力。用以下命令确认服务路径和 IMU 探测结果：
 
-【说明】
-- 旧 unit 写死了 /home/aidlux/cyberDuck/control/wheel_run/... 开机找不到脚本
-- 新安装脚本会按当前真实路径写入 /etc/systemd/system/wheel-drive.service
+systemctl show wheel-drive.service -p ExecStart -p Environment
+sudo journalctl -u wheel-drive.service -b --no-pager -g IMU

@@ -174,7 +174,13 @@ def i16_le(value: int) -> bytes:
 
 
 def unpack_i16_le(data: bytes, offset: int = 0) -> int:
-    return struct.unpack_from("<h", data, offset)[0]
+    # 回包可能短于预期；解析失败时返回 0，绝不让控制/卸力线程因坏帧崩溃。
+    if offset < 0 or len(data) < offset + 2:
+        return 0
+    try:
+        return struct.unpack_from("<h", data, offset)[0]
+    except (struct.error, TypeError, ValueError):
+        return 0
 
 
 @dataclass
@@ -353,12 +359,12 @@ class Motor:
 
     def update_from_status(self, frame: CanFrame) -> bool:
         data = frame.data
+        if not isinstance(data, (bytes, bytearray)) or not data:
+            return False
         self.state.motor_id = self.id
         self.state.can_id = frame.arb_id
-        self.state.payload = data
+        self.state.payload = bytes(data)
         self.state.t_rx = time.monotonic()
-        if not data:
-            return False
         cmd = data[0]
 
         # 0x0E 标准状态：query, fault, pos, vel, tqe
@@ -483,29 +489,37 @@ class MotorBus:
         self.send_cmd(motor_id, bytes([0x00, QUERY_TEMP]))
 
     def motors_not_stopped(self, motor_ids: Iterable[int]) -> List[int]:
-        """只认本轮 0x0C 回包。mode 仍是 0 表示没读到，不能当成已经停止。"""
+        """只认本轮 0x0C 回包。回读异常/坏帧不能阻断卸力。"""
         ids = list(motor_ids)
-        for mid in ids:
-            self.motors[mid].state.mode = 0
-            self.read_mode(mid)
-        self.collect(max(0.12, 0.015 * len(ids)))
-        return [mid for mid in ids if self.motors[mid].state.mode != MODE_STOP]
+        try:
+            for mid in ids:
+                self.motors[mid].state.mode = 0
+                self.read_mode(mid)
+            self.collect(max(0.12, 0.015 * len(ids)))
+            return [mid for mid in ids if self.motors[mid].state.mode != MODE_STOP]
+        except BaseException:
+            return ids
 
     def disable_all(self, motor_ids: Optional[Iterable[int]] = None, rounds: int = 5) -> List[int]:
-        """反复发停止，并用 0x0C 回读模式。力矩为 0 仍可能停在位置模式。"""
+        """先无条件发原始 stop 帧，再做一次尽力回读确认。
+
+        卸力路径不能依赖回包解析：坏帧/短帧/KeyboardInterrupt 都不能阻止 stop 帧发出。
+        """
         ids = list(motor_ids) if motor_ids is not None else list(self.motors)
-        pending = list(ids)
         frame = bytes([MODE_STOP, QUERY_STATUS])
-        for _ in range(max(1, rounds)):
-            if not pending:
-                break
-            for mid in pending:
-                self.send_cmd(mid, frame, reply=False)
+        for _ in range(max(1, int(rounds))):
+            for mid in ids:
+                try:
+                    self.send_cmd(mid, frame, reply=False)
+                except BaseException:
+                    pass
             time.sleep(0.03)
-            pending = self.motors_not_stopped(pending)
         # 给发送队列时间把停止帧推上总线，避免 close() 把队尾丢掉。
         time.sleep(0.08)
-        return pending
+        try:
+            return self.motors_not_stopped(ids)
+        except BaseException:
+            return ids
 
     def set_torque_limit(self, motor_id: int, nm: float) -> None:
         """新协议力矩上限随控制帧下发；这里缓存，供后续位置/速度指令使用。"""
@@ -636,7 +650,10 @@ class MotorBus:
             mid = motor_id_from_can_id(frame.arb_id)
             motor = self.motors.get(mid)
             if motor is not None:
-                motor.update_from_status(frame)
+                try:
+                    motor.update_from_status(frame)
+                except (struct.error, IndexError, ValueError, TypeError):
+                    pass
         return frames
 
     def pump(self, limit: int = 48) -> int:
@@ -684,7 +701,7 @@ class MotorBus:
 
         for mid in want:
             _step()
-            self.ping(mid)
+            self.read_status(mid)
             _note(self.collect(timeout_each))
         missing = [mid for mid in want if mid not in seen]
         if missing:
@@ -692,7 +709,7 @@ class MotorBus:
             self.can.drain(0.01)
             for mid in missing:
                 _step()
-                self.ping(mid)
+                self.read_status(mid)
                 _note(self.collect(max(timeout_each, 0.06)))
         return found
 

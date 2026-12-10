@@ -885,7 +885,7 @@ class LedRing:
 
 
 class BodyImu:
-    """自平衡用 I2C6 上的 LSM6DSV16X：pin31/GPIO24=SDA，pin11/GPIO25=SCL。"""
+    """自平衡用 LSM6DSV16X，默认接 IIC6。"""
 
     def __init__(self) -> None:
         self.lib = None
@@ -896,7 +896,10 @@ class BodyImu:
 
             from lsm6dsv16x import (
                 ADDRS,
+                IMU_BUS,
                 LSM6DSV16X,
+                SDA_LINE,
+                SCL_LINE,
                 WHO_AM_I_VAL,
                 I2CGpioError,
                 load_lib,
@@ -926,7 +929,7 @@ class BodyImu:
             if self.dev is None:
                 raise I2CGpioError("未找到 LSM6DSV16X")
             print(
-                "IMU 已打开：I2C6  pin31/GPIO24=SDA  pin11/GPIO25=SCL  "
+                f"IMU 已打开：{IMU_BUS.upper()}  GPIO{SDA_LINE}=SDA  GPIO{SCL_LINE}=SCL  "
                 f"LSM6DSV16X @ 0x{self.dev.addr:02X}，自平衡启用。"
             )
         except Exception as exc:

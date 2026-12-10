@@ -1,12 +1,14 @@
 #pragma once
 
+#include "motor/ht_protocol.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 
 namespace wheel {
 
-constexpr double kTwoPi = 6.283185307179586;
+using motor::ht::kTwoPi;
 constexpr float kDeadzone = 0.12f;
 constexpr float kSpeedArmS = 3.f;
 constexpr float kBootArmS = 2.f;  // 强制重启 PCAN 后再等一会才发指令
@@ -25,27 +27,13 @@ inline float battery_percent(float volts) {
     return std::clamp((volts - kBattEmptyV) / span * 100.f, 0.f, 100.f);
 }
 
-inline int16_t clip_i16(int value) {
-    if (value > 32700) return 32700;
-    if (value < -32700) return -32700;
-    return static_cast<int16_t>(value);
-}
-
-inline int16_t pos_to_int(double rad) {
-    return clip_i16(static_cast<int>(rad / kTwoPi * 10000.0));
-}
-
-inline int16_t vel_to_int(double rad_s) {
-    return clip_i16(static_cast<int>(rad_s / kTwoPi * 4000.0));
-}
-
-inline int16_t tqe_to_int(double nm) {
-    return clip_i16(static_cast<int>(nm * 100.0));
-}
-
-inline double pos_from_int(int16_t raw) { return raw * kTwoPi / 10000.0; }
-inline double vel_from_int(int16_t raw) { return raw * kTwoPi / 4000.0; }
-inline double tqe_from_int(int16_t raw) { return raw / 100.0; }
+using motor::ht::clip_i16;
+using motor::ht::pos_from_int;
+using motor::ht::pos_to_int;
+using motor::ht::tqe_from_int;
+using motor::ht::tqe_to_int;
+using motor::ht::vel_from_int;
+using motor::ht::vel_to_int;
 
 inline float rad2deg(float rad) { return rad * 57.2957795f; }
 inline float deg2rad(float deg) { return deg * 0.0174532925f; }

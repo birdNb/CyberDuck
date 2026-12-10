@@ -7,7 +7,7 @@
 #include "wheel/roll.hpp"
 
 #include "imu/lsm6.hpp"
-#include "wheel/bus.hpp"
+#include "motor/ht_bus.hpp"
 #include "wheel/can_log.hpp"
 #include "wheel/config.hpp"
 #include "wheel/log_prune.hpp"
@@ -52,8 +52,19 @@ extern char** environ;
 namespace wheel {
 
 int bring_up_can(const std::string& iface, const std::string& config);
+std::string setup_script_path(const std::string& config);
 
 namespace {
+
+using motor::ht::Bus;
+using motor::ht::DecodeResult;
+using motor::ht::Feedback;
+using motor::ht::Frame;
+
+std::unique_ptr<Bus> open_motor_bus(const Args& args) {
+    return std::make_unique<Bus>(args.iface, motor::ht::Trace{can_log_tx, can_log_rx},
+                                 setup_script_path(args.config));
+}
 
 volatile std::sig_atomic_t g_sig = 0;
 void on_signal(int) { g_sig = static_cast<std::sig_atomic_t>(g_sig + 1); }
@@ -944,7 +955,7 @@ void recover_bus(State* s) {
     for (int attempt = 0; attempt < 2 && g_sig == 0; ++attempt) {
         s->can_hb_ns.store(mono_ns(), std::memory_order_relaxed);
         if (!iface_up(s->args.iface)) bring_up_can(s->args.iface, s->args.config);
-        auto bus = std::make_unique<Bus>(s->args.iface);
+        auto bus = open_motor_bus(s->args);
         if (!bus->ok()) {
             std::fprintf(stderr, "重连失败：%s\n", bus->error().c_str());
             if (!wait_for(s, 0.4)) break;
@@ -1278,8 +1289,6 @@ void* can_thread(void* arg) {
 void* wd_thread(void* arg) {
     auto* s = static_cast<State*>(arg);
     s->fifo_wd.store(set_fifo(70) ? 1 : -1);
-    Bus bus(s->args.iface);
-    bool warned = false;
     bool latched = false;
     uint64_t lost_since = 0;
     timespec next{};
@@ -1293,19 +1302,17 @@ void* wd_thread(void* arg) {
         uint64_t ch = s->can_hb_ns.load(std::memory_order_relaxed);
         bool wheel_bad = drive && age_exceeds(now, wh, 150000000ull);
         bool can_bad = drive && age_exceeds(now, ch, 200000000ull);
-        if ((wheel_bad || can_bad) && bus.ok()) {
+        const bool watch = ph == PhSlew || ph == PhSettle || ph == PhDrive;
+        const bool down = watch && !iface_up(s->args.iface);
+        if ((wheel_bad || can_bad) && !down) {
             if (!latched) {
                 std::fprintf(stderr, "看门：%s心跳中断。不切停止模式，轮子保持最后的位置指令。\n", can_bad ? "CAN" : "轮子");
                 latched = true;
             }
         } else if (!wheel_bad && !can_bad) {
             latched = false;
-        } else if (!bus.ok() && !warned) {
-            std::fprintf(stderr, "看门没有自己的 CAN 口：%s\n", bus.error().c_str());
-            warned = true;
         }
         // 只在真实运动相关阶段盯链路；wait/hold 阶段电机回包本来就可能稀疏，容易误判触发重连。
-        bool watch = ph == PhSlew || ph == PhSettle || ph == PhDrive;
         static uint64_t last_rx = 0;
         static uint64_t rx_flat_since = 0;
         if (!watch || s->link_recover.load() != 0 || now < s->link_quiet_until_ns.load()) {
@@ -1313,7 +1320,6 @@ void* wd_thread(void* arg) {
             rx_flat_since = 0;
             last_rx = read_rx_packets(s->args.iface);
         } else {
-            bool down = !iface_up(s->args.iface);
             // 口还 UP 但电机回包计数长时间不动：PCAN RX 卡死或总线被灌死。
             // 不用“反馈变稀”判断，避免 RB 张望误触发；看内核 rx_packets。
             uint64_t rx = read_rx_packets(s->args.iface);
@@ -2057,7 +2063,7 @@ int run(const Args& args) {
     }
 
     while (g_sig == 0) {
-        auto bus = std::make_unique<Bus>(args.iface);
+        auto bus = open_motor_bus(args);
         if (!bus->ok()) {
             if (bring_up_can(args.iface, args.config) == 0) {
                 if (!wait_for(s, 0.5)) break;
@@ -2100,7 +2106,7 @@ int run(const Args& args) {
     if (!args.no_balance) {
         s->imu = std::make_unique<imu::Lsm6>();
         if (!s->imu->open()) {
-            std::printf("IMU 没打开（IIC0 GPIO44/45 @ 0x6B），自平衡/翻滚不可用。\n");
+            std::printf("IMU 没打开，自平衡/翻滚不可用。\n");
             s->imu.reset();
         } else {
             // 与 Python LSM6 一致：读 locomotion/config/imu_mount.json（R @ v_sensor = v_base）。

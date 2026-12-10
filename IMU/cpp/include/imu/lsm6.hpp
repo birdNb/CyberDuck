@@ -32,8 +32,8 @@ private:
     double last_read_s_ = -1;
     bool write_reg(int reg, int val);
     bool read_regs(int reg, uint8_t* out, int n);
-    bool open_hw();
-    bool open_bitbang();
+    bool open_hw(const char* path);
+    bool open_bitbang(int sda, int scl);
     bool configure();
 };
 

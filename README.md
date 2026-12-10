@@ -85,10 +85,10 @@ cd web
 
 ### IMU / TOF
 
-当前共用 Q6A **GPIO24/25 软件 I2C**，测试程序独占总线，不可同时跑。
+本机轮行服务的 IMU 接 **IIC0：PIN_3/GPIO44 (SDA)，PIN_5/GPIO45 (SCL)**。`wheel-drive.service` 设置 `CYBERDUCK_IMU_BUS=iic0`，C++ 优先探测 `/dev/i2c-0`，失败后使用同一对 GPIO。未指定环境变量的独立 IMU 工具默认走 IIC6（GPIO24/25）；测试本机 IMU 时显式指定 IIC0，并先停止正在使用同一总线的程序。
 
 ```bash
-cd IMU && python3 test_imu.py
+cd IMU && sudo env CYBERDUCK_IMU_BUS=iic0 python3 test_imu.py
 cd TOF && python3 test_tof.py
 ```
 

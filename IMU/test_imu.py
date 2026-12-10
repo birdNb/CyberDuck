@@ -90,7 +90,7 @@ def main() -> int:
     parser.add_argument(
         "--pullup",
         action="store_true",
-        help="用 TLMM 打开 GPIO_24/25 内部上拉（需要 sudo）",
+        help="用 TLMM 打开所选 I2C 引脚的内部上拉（需要 /dev/mem 和 sudo）",
     )
     args = parser.parse_args()
     maybe_rerun_as_root(args.pullup)
