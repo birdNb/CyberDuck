@@ -1,4 +1,6 @@
+#include "wheel/can_link_watch.hpp"
 #include "wheel/config.hpp"
+#include "wheel/hold_guard.hpp"
 #include "wheel/math.hpp"
 #include "wheel/plant.hpp"
 
@@ -27,8 +29,8 @@ void usage() {
         << "  --hip-tqe 2         自平衡时髋 pitch 力矩上限\n"
         << "  --wheel-tqe 3       轮子追速力矩上限\n"
         << "  --height-rate 0.15  升降全行程速率 1/s\n"
-        << "  --wheel-hz 50       轮子和 CAN 节拍\n"
-        << "  --body-hz 50        腿、侧倾、平衡节拍\n"
+        << "  --wheel-hz 100      轮子和 CAN 节拍，轮速 CAN 指令仍限 10 Hz\n"
+        << "  --body-hz 100       腿、侧倾、平衡节拍\n"
         << "  --no-balance        不打开 IMU\n"
         << "  --balance-kp 1 --balance-kd 0.1 --balance-max 40\n"
         << "  --balance-flip      平衡方向反了时翻转\n"
@@ -92,9 +94,76 @@ int self_test(const std::string& config_path) {
            "母线电压回包不刷新位置");
     expect(!ht::decode_feedback(feedback, status_reply, 7, 30).any && feedback.t_rx_ns == 20,
            "截断回包不刷新反馈");
+    const auto ms_ns = [](uint64_t ms) { return ms * 1000000ull; };
+    CanLinkWatch link;
+    auto check_link = [&](uint64_t ms, bool up, bool watch = true) {
+        return link.check(ms_ns(ms), watch, [up] { return up; });
+    };
+    // 实机：位置回包空窗约 5.52s，USB 重绑后回包已恢复，但旧包计数仍比重绑前低。
+    link.observe_position(ms_ns(1000));
+    bool no_false_release = check_link(1000, true) == CanLinkFault::None;
+    no_false_release &= check_link(6000, false) == CanLinkFault::None;
+    no_false_release &= check_link(6350, true) == CanLinkFault::None;
+    for (uint64_t ms = 6520; ms <= 11000; ms += 10) {
+        link.observe_position(ms_ns(ms));
+        no_false_release &= check_link(ms, true) == CanLinkFault::None;
+    }
+    expect(no_false_release, "PCAN 重绑后位置回包恢复，不二次重连或卸力");
+    expect(check_link(19999, true) == CanLinkFault::None &&
+               check_link(20000, true) == CanLinkFault::NoMotorFeedback,
+           "再次持续丢失位置回包才触发保护");
+    link = {};
+    expect(check_link(1000, false) == CanLinkFault::None &&
+               check_link(1999, false) == CanLinkFault::None &&
+               check_link(2000, false) == CanLinkFault::InterfaceDown,
+           "接口持续掉线仍触发保护");
+    link = {};
+    link.observe_position(ms_ns(1000));
+    expect(check_link(20000, true, false) == CanLinkFault::None &&
+               check_link(30000, true) == CanLinkFault::None &&
+               check_link(39000, true) == CanLinkFault::NoMotorFeedback,
+           "待机不计入位置回包超时");
+    HoldGuard guard;
+    auto hold_at = [&](uint64_t ms, float target_deg, float pos_deg = 0.f) {
+        const uint64_t ns = ms * 1000000ull;
+        return guard.update(deg2rad(target_deg), deg2rad(pos_deg), ns, ns);
+    };
+    expect(hold_at(1000, 2.9f) == HoldResult::WithinDeadband &&
+               hold_at(5000, 3.1f) == HoldResult::Tracking &&
+               hold_at(5100, 2.9f) == HoldResult::WithinDeadband,
+           "静止后短暂跨越 3 度不降扭");
+    bool tracking = true;
+    for (uint64_t ms = 6000; ms < 6900; ms += 100) {
+        tracking &= hold_at(ms, 6.f) == HoldResult::Tracking;
+    }
+    expect(tracking && hold_at(6900, 6.f) == HoldResult::Stalled, "持续偏差且 0.9 秒未移动才降扭");
+    expect(hold_at(7000, 6.f, 0.6f) == HoldResult::Tracking &&
+               hold_at(7100, -6.f, 0.6f) == HoldResult::Tracking,
+           "关节移动或偏差换向后重新计时");
+    expect(guard.update(deg2rad(-6.f), 0.f, 7100000000ull, 7400000000ull) == HoldResult::NoPosition &&
+               hold_at(7500, -6.f) == HoldResult::Tracking,
+           "过期位置反馈不能触发堵转");
+    tracking = true;
+    for (uint64_t ms = 7600; ms <= 8200; ms += 100) {
+        tracking &= hold_at(ms, -6.f) == HoldResult::Tracking;
+    }
+    tracking &= guard.update(deg2rad(-6.f), 0.f, 8200000000ull, 8399000000ull) == HoldResult::Tracking;
+    expect(tracking && hold_at(8500, -6.f) == HoldResult::Tracking, "采样曾中断则以新样本重新计时");
     expect(near(deadzone(0.12f), 0.f) && near(deadzone(1.f), 1.f), "死区");
     expect(near(smootherstep(0.f), 0.f) && near(smootherstep(1.f), 1.f) && near(smootherstep(0.5f), 0.5f),
            "平滑插值");
+    // 一秒的过渡每 10 ms 取一点，不跳过中间帧，也不越过端点。
+    auto angle_at = [](uint64_t ns) { return pose_angle(20.f, -80.f, pose_fraction(ns, 1.0)); };
+    bool monotonic = true;
+    for (uint64_t ns = 10000000ull; ns <= 1000000000ull; ns += 10000000ull) {
+        monotonic &= angle_at(ns) < angle_at(ns - 10000000ull);
+    }
+    expect(monotonic && angle_at(0) == 20.f && near(angle_at(500000000ull), -30.f) &&
+               angle_at(1000000000ull) == -80.f && angle_at(1010000000ull) == -80.f,
+           "100 Hz 单调插值与精确端点");
+    expect(std::fabs(angle_at(10000000ull) - angle_at(0)) < 0.01f &&
+               std::fabs(angle_at(1000000000ull) - angle_at(990000000ull)) < 0.01f,
+           "100 Hz 起止速度平滑");
     expect(near(ramp(0.f, 10.f, 25.f, 0.2f), 5.f), "斜坡");
     expect(lowpass(0.05f, 0.f, 0.04f, 0.2f) == 0.f, "低通回零");
     auto fwd = wheel_targets(1.f, 0.f, 0.f, 10.f, 6.f, 4.f);
@@ -115,12 +184,10 @@ int self_test(const std::string& config_path) {
     auto drive = cfg.poses.find("drive");
     auto ext = cfg.poses.find("extended");
     auto lean = cfg.poses.find("lean_right");
-    auto unload = cfg.poses.find("unload");
     expect(drive != cfg.poses.end() && drive->second.has(1), "drive 姿态");
     if (drive != cfg.poses.end()) expect(near(drive->second.deg[1], -32.83f), "drive 1 号角度");
     expect(ext != cfg.poses.end() && ext->second.has(2) && near(ext->second.deg[2], 0.f), "伸直姿态");
     expect(lean != cfg.poses.end() && lean->second.has(4) && near(lean->second.deg[4], 20.f), "右侧倾");
-    expect(unload != cfg.poses.end() && unload->second.has(7) && near(unload->second.deg[7], 122.f), "卸力姿态");
     if (fail) {
         std::cerr << "自检未通过，" << fail << " 项\n";
         return 1;

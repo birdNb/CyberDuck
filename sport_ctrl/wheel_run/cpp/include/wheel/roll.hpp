@@ -47,6 +47,7 @@ public:
     const std::string& reason() const { return reason_; }
     const std::string& source() const { return source_; }
     void step(float dt, const RollSense& in, RollGoal& out);
+    void cancel() { active_ = false; phase_ = PhaseIdle; }
 
 private:
     enum Phase : int { PhaseIdle = 0, PhaseApproach = 1, PhaseRun = 2 };

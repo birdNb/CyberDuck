@@ -35,6 +35,7 @@ public:
     const float* last_action() const { return last_action_; }
     const std::string& reason() const { return reason_; }
     void step(float dt, const GetupSense& in, GetupGoal& out);
+    void cancel() { active_ = false; have_prev_ = false; }
 
 private:
     bool ready_ = false;

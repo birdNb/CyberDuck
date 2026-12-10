@@ -66,6 +66,16 @@ inline float smootherstep(float u) {
     return u * u * u * (u * (u * 6.f - 15.f) + 10.f);
 }
 
+inline float pose_fraction(uint64_t elapsed_ns, double duration_s) {
+    return smootherstep(static_cast<float>(static_cast<double>(elapsed_ns) * 1e-9 / duration_s));
+}
+
+inline float pose_angle(float start, float goal, float fraction) {
+    if (fraction <= 0.f) return start;
+    if (fraction >= 1.f) return goal;
+    return start + (goal - start) * fraction;
+}
+
 struct WheelPair {
     float left = 0;
     float right = 0;

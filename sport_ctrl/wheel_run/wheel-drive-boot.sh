@@ -28,4 +28,4 @@ fi
 # 给 PCAN-USB / 电机一点时间消化缓冲，再扫总线、发指令。
 echo "等待 2 秒再启动驾驶程序…"
 sleep 2
-exec "${BIN}" --config "${ROOT}/sport_ctrl/pose_contrl/pose_config.yaml" --wheel-hz 50 --body-hz 50
+exec "${BIN}" --config "${ROOT}/sport_ctrl/pose_contrl/pose_config.yaml" --wheel-hz 100 --body-hz 100
