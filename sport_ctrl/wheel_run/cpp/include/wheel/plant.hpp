@@ -17,9 +17,8 @@ struct Args {
     float hip_torque = 2.f;
     float wheel_torque = 3.f;
     float height_rate = 0.15f;
-    float balance_kp = 1.f;
-    float balance_kd = 0.1f;
-    float balance_max = 40.f;
+    float balance_accel = 8.f;
+    float balance_max = 12.f;
     bool balance_flip = false;
     bool no_balance = false;
     bool no_wait_y = false;

@@ -3,6 +3,8 @@ add_executable(wheel_drive
     src/can_log.cpp
     src/config.cpp
     src/plant.cpp
+    src/pitch_lqr.cpp
+    src/pitch_lqr_test.cpp
     src/getup.cpp
     src/roll.cpp
     src/policy_log.cpp

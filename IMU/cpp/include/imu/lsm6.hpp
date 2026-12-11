@@ -8,6 +8,7 @@ struct PolicySample {
     float gyro[3];     // trunk, rad/s
     float gravity[3];  // trunk, 单位向量
     bool ok = false;
+    float accel_m_s2 = 0.f;  // 归一化前的加速度模长
 };
 
 class Lsm6 {

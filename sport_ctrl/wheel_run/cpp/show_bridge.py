@@ -99,6 +99,7 @@ def main() -> int:
     head: HeadLook | None = None
     head_lock = threading.Lock()
     phase = "boot"
+    phase_epoch = "0"
     drive_ready = False
     homing = False
     cancel_home = False
@@ -199,6 +200,7 @@ def main() -> int:
                     continue
                 if parts[0] == "P" and len(parts) >= 2:
                     phase = parts[1]
+                    phase_epoch = parts[2] if len(parts) >= 3 else "0"
                 elif parts[0] == "I" and len(parts) >= 2:
                     imu_ok = parts[1] == "1" and len(parts) >= 8
                     if imu_ok:
@@ -237,7 +239,7 @@ def main() -> int:
                             head = HeadLook(mouth, stand)
                             cancel_home = False
                     begin_drive_head()
-            elif phase in ("stop", "exit"):
+            elif phase in ("unload", "stop", "exit"):
                 if homing:
                     cancel_home = True
                 elif head is not None:
@@ -304,7 +306,7 @@ def main() -> int:
             lb_prev = pad.lb_held() and phase == "drive"
 
             skill = None
-            if phase in ("stop", "exit") or g_on:
+            if phase in ("unload", "stop", "exit") or g_on:
                 if roulade.active:
                     roulade.update(dt, gravity, gyro, bus, {"yaw": 0.0, "roll": 0.0}, arm=True)
             elif not imu_ok:
@@ -330,7 +332,7 @@ def main() -> int:
                 current.return_to_drive()
             was_skill = skill_on
 
-            reply = ["W 0"]
+            reply = [f"E {phase_epoch}", "W 0"]
             if current is not None:
                 reply.append(
                     f"F {float(current.fb.get('yaw', 0.0)):.3f} {float(current.fb.get('roll', 0.0)):.3f}"

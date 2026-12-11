@@ -61,6 +61,22 @@ inline float lowpass(float cur, float goal, float tau, float dt) {
     return next;
 }
 
+struct WheelRamp {
+    float requested = 0.f;
+    float speed = 0.f;
+
+    void update(float target, float accel, float smooth, float dt, bool limit_output) {
+        // 目标已掉头时丢掉低通前积攒的超前量，避免收到减速请求后继续加速。
+        if (limit_output && ((requested > speed && target <= speed) || (requested < speed && target >= speed))) {
+            requested = speed;
+        }
+        requested = ramp(requested, target, accel, dt);
+        const float next = lowpass(speed, requested, smooth, dt);
+        // 低通追赶与回零吸附同样不能突破加/减速度上限。
+        speed = limit_output ? ramp(speed, next, accel, dt) : next;
+    }
+};
+
 inline float smootherstep(float u) {
     u = std::clamp(u, 0.f, 1.f);
     return u * u * u * (u * (u * 6.f - 15.f) + 10.f);

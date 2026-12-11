@@ -198,6 +198,7 @@ PolicySample Lsm6::read_raw() {
     float acc_b[3];
     mul_mount(mount_, acc_s, acc_b);
     float measured[3] = {-acc_b[0], -acc_b[1], -acc_b[2]};
+    s.accel_m_s2 = std::hypot(acc_b[0], acc_b[1], acc_b[2]);
     normalize(measured, -1.f);
     s.gravity[0] = measured[0];
     s.gravity[1] = measured[1];
@@ -221,6 +222,7 @@ PolicySample Lsm6::read() {
     mul_mount(mount_, acc_s, acc_b);
 
     float measured[3] = {-acc_b[0], -acc_b[1], -acc_b[2]};
+    s.accel_m_s2 = std::hypot(acc_b[0], acc_b[1], acc_b[2]);
     normalize(measured, -1.f);
     double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     double dt = last_read_s_ < 0 ? 0 : now - last_read_s_;
@@ -237,8 +239,7 @@ PolicySample Lsm6::read() {
         grav_[1] -= static_cast<float>(dt) * (wz * gx - wx * gz);
         grav_[2] -= static_cast<float>(dt) * (wx * gy - wy * gx);
         normalize(grav_, -1.f);
-        float an = std::sqrt(acc_b[0] * acc_b[0] + acc_b[1] * acc_b[1] + acc_b[2] * acc_b[2]);
-        if (an > 7.f && an < 13.f) {
+        if (s.accel_m_s2 > 7.f && s.accel_m_s2 < 13.f) {
             float a = static_cast<float>(1.0 - std::exp(-dt / kGravityTau));
             grav_[0] = (1.f - a) * grav_[0] + a * measured[0];
             grav_[1] = (1.f - a) * grav_[1] + a * measured[1];

@@ -2,7 +2,9 @@
 #include "wheel/config.hpp"
 #include "wheel/hold_guard.hpp"
 #include "wheel/math.hpp"
+#include "wheel/pitch_lqr.hpp"
 #include "wheel/plant.hpp"
+#include "wheel/unload.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -32,19 +34,25 @@ void usage() {
         << "  --wheel-hz 100      轮子和 CAN 节拍，轮速 CAN 指令仍限 10 Hz\n"
         << "  --body-hz 100       腿、侧倾、平衡节拍\n"
         << "  --no-balance        不打开 IMU\n"
-        << "  --balance-kp 1 --balance-kd 0.1 --balance-max 40\n"
+        << "  --balance-accel 8   Pitch LQR 开启时的轮速斜坡上限 rad/s^2\n"
+        << "  --balance-max 12    每侧髋 Pitch 补偿角度上限\n"
         << "  --balance-flip      平衡方向反了时翻转\n"
         << "  --swap-wheels       交换左右轮角色\n"
         << "  --no-wait-y         扫描后立刻进入姿态\n"
         << "  --can-log           记录混合轮速/位置 CAN 报文到 logs/can_mix_*.csv（默认开）\n"
         << "  --no-can-log        关闭报文记录\n"
-        << "  --self-test         检查 CAN 报文、摇杆和姿态文件，不打开电机\n";
+        << "  --self-test         检查 CAN 报文、摇杆、姿态文件和 Pitch LQR，不打开电机\n";
 }
 
 bool take_float(int& i, int argc, char** argv, float& dst) {
     if (i + 1 >= argc) return false;
-    dst = std::strtof(argv[++i], nullptr);
-    return true;
+    const char* option = argv[i];
+    const char* value = argv[++i];
+    char* end = nullptr;
+    dst = std::strtof(value, &end);
+    if (end != value && *end == '\0' && std::isfinite(dst)) return true;
+    std::cerr << "无效的数值: " << option << ' ' << value << "\n";
+    return false;
 }
 
 bool near(float a, float b) { return std::fabs(a - b) < 1e-3f; }
@@ -177,6 +185,25 @@ int self_test(const std::string& config_path) {
     expect(chase.raw == static_cast<int16_t>(-31636), "追速回绕");
     expect(wheel_chase(1000, 0.f).raw == 1000, "零速保持当前角");
     expect(wheel_sign(1) == 1.f && wheel_sign(6) == -1.f, "轮子方向");
+    expect(unload_b_action(8, 8, true) == BAction::None &&
+               unload_b_action(8, 9, true) == BAction::GoToUnload &&
+               unload_b_action(9, 10, false) == BAction::StopNow &&
+               unload_b_action(8, 10, true) == BAction::StopNow &&
+               unload_b_action(UINT32_MAX, 0, true) == BAction::GoToUnload,
+           "单按进入卸力姿态，过渡中第二次或同拍双按直接卸力");
+    expect(unload_body_mask(kUnloadWheelMask | kUnloadRollMask) == kUnloadRollMask,
+           "卸力姿态忽略两轮绝对角度，保留髋 Roll");
+    motor::ht::Feedback parked;
+    parked.t_pos_ns = ms_ns(1000);
+    parked.position = deg2rad(94.f);
+    expect(unload_joint_arrived(parked, 11, 92.f, ms_ns(1100), ms_ns(990)) &&
+               !unload_joint_arrived(parked, 11, 92.f, ms_ns(1100), ms_ns(1001)) &&
+               !unload_joint_arrived(parked, 11, 92.f, ms_ns(1301), ms_ns(990)) &&
+               !unload_joint_arrived(parked, 11, 90.f, ms_ns(1100), ms_ns(990)) &&
+               unload_joint_arrived(parked, 7, 90.f, ms_ns(1100), ms_ns(990)),
+           "按新鲜位置反馈确认到位，左膝保留 5 度余量");
+    parked.velocity = 0.4f;
+    expect(!unload_joint_arrived(parked, 11, 94.f, ms_ns(1100), ms_ns(990)), "运动中的关节不能判定到位");
 
     YamlCfg cfg;
     std::string err;
@@ -188,6 +215,7 @@ int self_test(const std::string& config_path) {
     if (drive != cfg.poses.end()) expect(near(drive->second.deg[1], -32.83f), "drive 1 号角度");
     expect(ext != cfg.poses.end() && ext->second.has(2) && near(ext->second.deg[2], 0.f), "伸直姿态");
     expect(lean != cfg.poses.end() && lean->second.has(4) && near(lean->second.deg[4], 20.f), "右侧倾");
+    fail += pitch_self_test();
     if (fail) {
         std::cerr << "自检未通过，" << fail << " 项\n";
         return 1;
@@ -215,29 +243,27 @@ int main(int argc, char** argv) {
         } else if (a == "--pose" && i + 1 < argc) {
             args.pose = argv[++i];
         } else if (a == "--vmax" && i + 1 < argc) {
-            take_float(i, argc, argv, args.vmax);
+            if (!take_float(i, argc, argv, args.vmax)) return 2;
         } else if (a == "--turn" && i + 1 < argc) {
-            take_float(i, argc, argv, args.turn);
+            if (!take_float(i, argc, argv, args.turn)) return 2;
         } else if (a == "--spin" && i + 1 < argc) {
-            take_float(i, argc, argv, args.spin);
+            if (!take_float(i, argc, argv, args.spin)) return 2;
         } else if (a == "--accel" && i + 1 < argc) {
-            take_float(i, argc, argv, args.accel);
+            if (!take_float(i, argc, argv, args.accel)) return 2;
         } else if (a == "--speed-smooth" && i + 1 < argc) {
-            take_float(i, argc, argv, args.smooth);
+            if (!take_float(i, argc, argv, args.smooth)) return 2;
         } else if (a == "--tqe" && i + 1 < argc) {
-            take_float(i, argc, argv, args.torque);
+            if (!take_float(i, argc, argv, args.torque)) return 2;
         } else if (a == "--hip-tqe" && i + 1 < argc) {
-            take_float(i, argc, argv, args.hip_torque);
+            if (!take_float(i, argc, argv, args.hip_torque)) return 2;
         } else if (a == "--wheel-tqe" && i + 1 < argc) {
-            take_float(i, argc, argv, args.wheel_torque);
+            if (!take_float(i, argc, argv, args.wheel_torque)) return 2;
         } else if (a == "--height-rate" && i + 1 < argc) {
-            take_float(i, argc, argv, args.height_rate);
-        } else if (a == "--balance-kp" && i + 1 < argc) {
-            take_float(i, argc, argv, args.balance_kp);
-        } else if (a == "--balance-kd" && i + 1 < argc) {
-            take_float(i, argc, argv, args.balance_kd);
+            if (!take_float(i, argc, argv, args.height_rate)) return 2;
+        } else if (a == "--balance-accel" && i + 1 < argc) {
+            if (!take_float(i, argc, argv, args.balance_accel)) return 2;
         } else if (a == "--balance-max" && i + 1 < argc) {
-            take_float(i, argc, argv, args.balance_max);
+            if (!take_float(i, argc, argv, args.balance_max)) return 2;
         } else if (a == "--wheel-hz" && i + 1 < argc) {
             args.wheel_hz = std::atoi(argv[++i]);
         } else if (a == "--body-hz" && i + 1 < argc) {
@@ -260,9 +286,11 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    if (args.vmax <= 0.f || args.vmax > 50.f || args.accel <= 0.f || args.wheel_hz < 50 || args.wheel_hz > 500 ||
-        args.body_hz < 20 || args.body_hz > 500 || args.torque <= 0.f || args.wheel_torque <= 0.f) {
-        std::cerr << "速度、力矩或节拍超出允许范围\n";
+    if (args.vmax <= 0.f || args.vmax > 50.f || args.turn < 0.f || args.spin < 0.f || args.accel <= 0.f ||
+        args.smooth < 0.f || args.height_rate < 0.f || args.wheel_hz < 50 || args.wheel_hz > 500 ||
+        args.body_hz < 20 || args.body_hz > 500 || args.torque <= 0.f || args.hip_torque <= 0.f ||
+        args.wheel_torque <= 0.f || args.balance_accel <= 0.f || args.balance_max <= 0.f || args.balance_max > 40.f) {
+        std::cerr << "速度、力矩、平衡限幅或节拍超出允许范围\n";
         return 2;
     }
     if (test) return wheel::self_test(args.config);
