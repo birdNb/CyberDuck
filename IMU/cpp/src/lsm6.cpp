@@ -208,22 +208,12 @@ PolicySample Lsm6::read_raw() {
 }
 
 PolicySample Lsm6::read() {
-    PolicySample s;
-    uint8_t buf[12];
-    if (!opened_ || !read_regs(0x22, buf, 12)) return s;
-    float gyro_s[3] = {s16(buf[0], buf[1]) * static_cast<float>(kGyroRad),
-                       s16(buf[2], buf[3]) * static_cast<float>(kGyroRad),
-                       s16(buf[4], buf[5]) * static_cast<float>(kGyroRad)};
-    float acc_s[3] = {s16(buf[6], buf[7]) * static_cast<float>(kAccLsb) * kG,
-                      s16(buf[8], buf[9]) * static_cast<float>(kAccLsb) * kG,
-                      s16(buf[10], buf[11]) * static_cast<float>(kAccLsb) * kG};
-    mul_mount(mount_, gyro_s, s.gyro);
-    float acc_b[3];
-    mul_mount(mount_, acc_s, acc_b);
+    return project_gravity(read_raw());
+}
 
-    float measured[3] = {-acc_b[0], -acc_b[1], -acc_b[2]};
-    s.accel_m_s2 = std::hypot(acc_b[0], acc_b[1], acc_b[2]);
-    normalize(measured, -1.f);
+PolicySample Lsm6::project_gravity(PolicySample s) {
+    if (!s.ok) return s;
+    const float measured[3] = {s.gravity[0], s.gravity[1], s.gravity[2]};
     double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     double dt = last_read_s_ < 0 ? 0 : now - last_read_s_;
     last_read_s_ = now;
@@ -250,7 +240,6 @@ PolicySample Lsm6::read() {
     s.gravity[0] = grav_[0];
     s.gravity[1] = grav_[1];
     s.gravity[2] = grav_[2];
-    s.ok = true;
     return s;
 }
 

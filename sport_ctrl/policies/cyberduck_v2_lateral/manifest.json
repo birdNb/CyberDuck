@@ -1,0 +1,60 @@
+{
+  "bundle": "cyberduck_v2_lateral",
+  "task": "CyberDuckV2-Flat-Lateral",
+  "description": "CyberDuck V2 平地侧向移动（左/右）策略；只接受机体系横向速度指令 lin_vel_y，前后与偏航指令为 0。",
+  "source_run": "logs/rsl_rl/cyberduck_v2_flat_lateral/2026-12-01_22-13-56_lateral_linvel_y_2048_seed0",
+  "source_checkpoint": "model_5999.pt",
+  "iteration": 5999,
+  "checkpoint": "model.pt",
+  "sha256": "d9f61e3c7ce299920ffc129dd7ea116874ec12cd5bd011749ca80c5c134e2143",
+  "contract": "rolling_h5_a10_bounded_v2_vx05",
+  "interface": {
+    "actor_observation_dim": 225,
+    "actor_history_length": 5,
+    "critic_observation_dim": 52,
+    "action_dim": 10,
+    "action_layout": "8 position joints + 2 ankle velocity joints (head/neck/mouth held)",
+    "control_hz": 50,
+    "episode_length_s": 20.0
+  },
+  "command": {
+    "type": "twist (body frame)",
+    "lin_vel_x": [0.0, 0.0],
+    "lin_vel_y": [-0.3, 0.3],
+    "ang_vel_z": [0.0, 0.0],
+    "rel_standing_envs": 0.1,
+    "note": "+y = 左移，-y = 右移（机体系）；命令带加速度斜坡。"
+  },
+  "training": {
+    "num_envs": 2048,
+    "seed": 0,
+    "max_iterations": 6000,
+    "learning_rate": 0.001,
+    "schedule": "adaptive"
+  },
+  "evaluation": {
+    "num_envs": 32,
+    "steps": 600,
+    "seed": 0,
+    "mean_abs_y_velocity_error_m_s": 0.0225,
+    "p95_abs_y_velocity_error_m_s": 0.112,
+    "left_mean_abs_y_err_m_s": 0.0307,
+    "right_mean_abs_y_err_m_s": 0.0258,
+    "sign_match_rate": 0.697,
+    "mean_abs_velocity_x_m_s": 0.0156,
+    "done_events": 0,
+    "file": "metrics/lateral_eval.json"
+  },
+  "status": {
+    "lateral_tracking_ok": true,
+    "stable_no_falls": true,
+    "sim_only": true,
+    "onnx": false,
+    "hardware_calibrated": false
+  },
+  "warnings": [
+    "左右方向匹配率约 70%，部分来自命令斜坡/静止段；稳态跟踪误差约 2 cm/s。",
+    "这是仿真 .pt，未做 ONNX / 实机标定。",
+    "横向速度指令范围为 ±0.3 m/s；实机使用前需限速与标定。"
+  ]
+}

@@ -20,6 +20,8 @@ public:
     PolicySample read();
     // 这一拍的陀螺和加速度方向。不改 read() 里的重力滤波状态。
     PolicySample read_raw();
+    // 用同一拍原始采样更新投影重力，不再访问 I²C。
+    PolicySample project_gravity(PolicySample sample);
     ~Lsm6() { close(); }
 
 private:

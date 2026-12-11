@@ -47,13 +47,17 @@ DecodeResult decode_feedback(Feedback& fb, const uint8_t* data, int dlc, uint64_
         case 0x0F:
             if (dlc < 3) return {};
             fb.voltage = static_cast<float>(read_i16(data + 1)) * 0.1f;
+            fb.t_voltage_ns = now_ns;
             break;
         case 0x0D: {
             if (dlc < 5) return {};
             fb.mode = data[1];
             fb.fault = data[2];
             float voltage = static_cast<float>(read_i16(data + 3)) * 0.1f;
-            if (voltage > 5.f) fb.voltage = voltage;
+            if (voltage > 5.f) {
+                fb.voltage = voltage;
+                fb.t_voltage_ns = now_ns;
+            }
             break;
         }
         case 0x03:

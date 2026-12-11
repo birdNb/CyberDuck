@@ -8,6 +8,7 @@ struct Args {
     std::string config = "/home/aidlux/cyberDuck/sport_ctrl/pose_contrl/pose_config.yaml";
     std::string iface = "can0";
     std::string pose = "drive";
+    std::string lateral_model;
     float vmax = 20.f;
     float turn = 12.f;
     float spin = 8.f;
@@ -23,12 +24,13 @@ struct Args {
     bool no_balance = false;
     bool no_wait_y = false;
     bool swap_wheels = false;
-    bool can_log = true;  // 混合轮速+位置报文落盘 logs/can_mix_*.csv
+    bool diagnostic_logs = false;
+    bool can_log = false;
     int wheel_hz = 100;
     int body_hz = 100;
 };
 
 int run(const Args& args);
-int self_test(const std::string& config_path);
+int self_test(const std::string& config_path, const std::string& lateral_model);
 
 }  // namespace wheel

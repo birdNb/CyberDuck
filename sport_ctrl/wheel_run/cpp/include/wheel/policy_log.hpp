@@ -6,6 +6,9 @@ namespace wheel {
 void set_policy_bus_metrics(float volts, float battery_pct);
 void get_policy_bus_metrics(float* volts, float* battery_pct);
 
+// 在策略线程启动前设置。
+void set_policy_logging_enabled(bool enabled);
+
 // 按给定顺序写一行。输入在前，输出在后。同一名字第一次调用时建文件并写表头。
 // 每行末尾固定追加 voltage_v,battery_pct。
 void log_policy_run(const char* name, const char* const* input_names, int n_in, const float* input,

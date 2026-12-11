@@ -1,5 +1,6 @@
 #include "wheel/can_log.hpp"
 
+#include "wheel/log_paths.hpp"
 #include "wheel/log_prune.hpp"
 #include "wheel/math.hpp"
 
@@ -7,7 +8,6 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
-#include <sys/stat.h>
 #include <time.h>
 
 namespace wheel {
@@ -97,17 +97,17 @@ void write_row(const char* dir, int mid, uint32_t arb, const uint8_t* d, int dlc
 void can_log_open() {
     std::lock_guard<std::mutex> lk(g_mu);
     if (g_fp) return;
-    ::mkdir("/home/aidlux/cyberDuck/sport_ctrl/wheel_run/logs", 0755);
+    make_diagnostic_log_dir();
     time_t now = time(nullptr);
     tm tm_now{};
     localtime_r(&now, &tm_now);
     char stamp[32];
     std::strftime(stamp, sizeof(stamp), "%Y%m%d_%H%M%S", &tm_now);
-    char path[256];
-    std::snprintf(path, sizeof(path), "/home/aidlux/cyberDuck/sport_ctrl/wheel_run/logs/can_mix_%s.csv", stamp);
+    char path[sizeof(kDiagnosticLogDir) + 64];
+    std::snprintf(path, sizeof(path), "%s/can_mix_%s.csv", kDiagnosticLogDir, stamp);
     g_fp = std::fopen(path, "w");
     if (!g_fp) return;
-    prune_csv_logs("/home/aidlux/cyberDuck/sport_ctrl/wheel_run/logs", "can_mix_", 10);
+    prune_csv_logs(kDiagnosticLogDir, "can_mix_", 10);
     setvbuf(g_fp, nullptr, _IOFBF, 1 << 16);
     std::fprintf(g_fp, "t_s,dir,id,arb,dlc,hex,kind,query,pos_rad,vel_rad_s,tqe_nm,fault\n");
     std::fprintf(g_fp, "# TX arb=0x18000|id  RX arb=0x10000|(id<<8)  POS=0x1F VEL=0x1C QSTAT=00 0E\n");

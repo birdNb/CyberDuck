@@ -1,0 +1,16 @@
+{
+  "checkpoint": "logs/rsl_rl/cyberduck_v2_flat_lateral/2026-12-01_22-13-56_lateral_linvel_y_2048_seed0/model_5999.pt",
+  "num_envs": 32,
+  "steps": 600,
+  "mean_abs_y_err": 0.02246200107038021,
+  "p95_abs_y_err": 0.11228492110967636,
+  "left_mean_abs_y_err": 0.03071347251534462,
+  "right_mean_abs_y_err": 0.025783130899071693,
+  "mean_abs_cmd_y": 0.10788293182849884,
+  "mean_abs_vel_y": 0.09304874390363693,
+  "sign_match_rate": 0.6966666579246521,
+  "mean_abs_cmd_x": 0.0,
+  "mean_abs_vel_x": 0.015645265579223633,
+  "done_events": 0,
+  "done_fraction_per_step": 0.0
+}

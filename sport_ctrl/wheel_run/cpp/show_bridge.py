@@ -83,9 +83,10 @@ def _meas_deg(bus: _Bus, can: int, fallback: float) -> float:
 
 def main() -> int:
     if len(sys.argv) < 3:
-        print("用法: show_bridge.py <socket> <pose_config.yaml>", flush=True)
+        print("用法: show_bridge.py <socket> <pose_config.yaml> [--rt-lateral]", flush=True)
         return 2
     sock_path, config = sys.argv[1], sys.argv[2]
+    rt_lateral = "--rt-lateral" in sys.argv[3:]
     stand = _stand_deg(config)
     bus = _Bus()
     mouth = Mouth()
@@ -273,7 +274,7 @@ def main() -> int:
                 pad.button_rb = False
 
             looking = current is not None and current.active()
-            rt = 0.0 if bogus or phase != "drive" or looking else max(pad.rt_level(), 1.0 if rt_on else 0.0)
+            rt = 0.0 if rt_lateral or bogus or phase != "drive" or looking else max(pad.rt_level(), 1.0 if rt_on else 0.0)
             if looking:
                 mouth_was_down = False
             elif rt >= 0.35:
@@ -306,7 +307,7 @@ def main() -> int:
             lb_prev = pad.lb_held() and phase == "drive"
 
             skill = None
-            if phase in ("unload", "stop", "exit") or g_on:
+            if phase in ("lateral", "unload", "stop", "exit") or g_on:
                 if roulade.active:
                     roulade.update(dt, gravity, gyro, bus, {"yaw": 0.0, "roll": 0.0}, arm=True)
             elif not imu_ok:
@@ -332,7 +333,7 @@ def main() -> int:
                 current.return_to_drive()
             was_skill = skill_on
 
-            reply = [f"E {phase_epoch}", "W 0"]
+            reply = [f"E {phase_epoch}", "W 0", f"H {int(homing or looking or skill_on or g_on or mouth_was_down)}"]
             if current is not None:
                 reply.append(
                     f"F {float(current.fb.get('yaw', 0.0)):.3f} {float(current.fb.get('roll', 0.0)):.3f}"

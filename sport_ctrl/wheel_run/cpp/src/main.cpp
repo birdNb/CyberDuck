@@ -1,6 +1,8 @@
 #include "wheel/can_link_watch.hpp"
 #include "wheel/config.hpp"
+#include "wheel/health_log.hpp"
 #include "wheel/hold_guard.hpp"
+#include "wheel/lateral.hpp"
 #include "wheel/math.hpp"
 #include "wheel/pitch_lqr.hpp"
 #include "wheel/plant.hpp"
@@ -12,6 +14,7 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <string>
 
 namespace {
@@ -24,7 +27,9 @@ void usage() {
         << "  --iface can0\n"
         << "  --pose drive\n"
         << "  --vmax 20           按住 LT 的全速 rad/s，不按只有一半\n"
-        << "  --turn 12 --spin 8  转弯和自转上限，同样按 LT 才到全额\n"
+        << "  --turn 12          左摇杆转弯上限，同样按 LT 才到全额\n"
+        << "  --spin 8           未配置横移时的右摇杆自转上限\n"
+        << "  --lateral-model 文件 加载横移权重，站稳后按住 RT 并左右拨右摇杆触发\n"
         << "  --accel 40          轮速斜坡 rad/s^2\n"
         << "  --speed-smooth 0.04 轮速低通时间常数秒\n"
         << "  --tqe 2             腿的力矩上限 N·m\n"
@@ -39,9 +44,10 @@ void usage() {
         << "  --balance-flip      平衡方向反了时翻转\n"
         << "  --swap-wheels       交换左右轮角色\n"
         << "  --no-wait-y         扫描后立刻进入姿态\n"
-        << "  --can-log           记录混合轮速/位置 CAN 报文到 logs/can_mix_*.csv（默认开）\n"
+        << "  --diagnostic-logs   开启驾驶、策略和逐帧 CAN 日志（默认关）\n"
+        << "  --can-log           单独开启逐帧 CAN 日志\n"
         << "  --no-can-log        关闭报文记录\n"
-        << "  --self-test         检查 CAN 报文、摇杆、姿态文件和 Pitch LQR，不打开电机\n";
+        << "  --self-test         检查 CAN 报文、摇杆、姿态、Pitch LQR 和健康日志，不打开电机\n";
 }
 
 bool take_float(int& i, int argc, char** argv, float& dst) {
@@ -61,7 +67,7 @@ bool near(float a, float b) { return std::fabs(a - b) < 1e-3f; }
 
 namespace wheel {
 
-int self_test(const std::string& config_path) {
+int self_test(const std::string& config_path, const std::string& lateral_model) {
     int fail = 0;
     auto expect = [&](bool ok, const char* name) {
         if (ok) return;
@@ -77,11 +83,13 @@ int self_test(const std::string& config_path) {
     };
     const uint8_t expected_pos[] = {0x1F, 0x00, 0x3C, 0xF6, 0xA0, 0x0F, 0xC8, 0x00};
     const uint8_t expected_vel[] = {0x1C, 0x00, 0x60, 0xF0};
+    const uint8_t expected_zero_vel[] = {0x1C, 0x00, 0x00, 0x00};
     const uint8_t expected_stop[] = {0x01, 0x00};
     const uint8_t expected_query[] = {0x00, 0x0E};
     const uint8_t expected_voltage[] = {0x00, 0x0F};
     expect(matches(ht::position_command(-2500, ht::kTwoPi, 2.0), expected_pos), "位速矩报文");
     expect(matches(ht::velocity_command(-ht::kTwoPi), expected_vel), "负轮速报文");
+    expect(matches(ht::velocity_command(0.f), expected_zero_vel), "零轮速报文不同于卸力");
     expect(matches(ht::stop_command(), expected_stop), "停止报文");
     expect(matches(ht::status_query(), expected_query), "状态查询报文");
     expect(matches(ht::voltage_query(), expected_voltage), "电压查询报文");
@@ -98,9 +106,12 @@ int self_test(const std::string& config_path) {
            "电机状态回包解码");
     const auto volts = ht::decode_feedback(feedback, voltage_reply, sizeof(voltage_reply), 20);
     expect(volts.any && !volts.position && near(feedback.voltage, 21.6f) &&
-               feedback.t_rx_ns == 20 && feedback.t_pos_ns == 10,
+               feedback.t_voltage_ns == 20 && feedback.t_rx_ns == 20 && feedback.t_pos_ns == 10,
            "母线电压回包不刷新位置");
-    expect(!ht::decode_feedback(feedback, status_reply, 7, 30).any && feedback.t_rx_ns == 20,
+    ht::decode_feedback(feedback, status_reply, sizeof(status_reply), 25);
+    expect(feedback.t_voltage_ns == 20, "状态回包不刷新电压");
+    expect(!ht::decode_feedback(feedback, status_reply, 7, 30).any && feedback.t_rx_ns == 25 &&
+               feedback.t_voltage_ns == 20,
            "截断回包不刷新反馈");
     const auto ms_ns = [](uint64_t ms) { return ms * 1000000ull; };
     CanLinkWatch link;
@@ -216,6 +227,8 @@ int self_test(const std::string& config_path) {
     expect(ext != cfg.poses.end() && ext->second.has(2) && near(ext->second.deg[2], 0.f), "伸直姿态");
     expect(lean != cfg.poses.end() && lean->second.has(4) && near(lean->second.deg[4], 20.f), "右侧倾");
     fail += pitch_self_test();
+    fail += lateral_self_test(lateral_model);
+    fail += health_log_self_test();
     if (fail) {
         std::cerr << "自检未通过，" << fail << " 项\n";
         return 1;
@@ -229,6 +242,7 @@ int self_test(const std::string& config_path) {
 int main(int argc, char** argv) {
     wheel::Args args;
     bool test = false;
+    std::optional<bool> can_log_override;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--help" || a == "-h") {
@@ -242,6 +256,8 @@ int main(int argc, char** argv) {
             args.iface = argv[++i];
         } else if (a == "--pose" && i + 1 < argc) {
             args.pose = argv[++i];
+        } else if (a == "--lateral-model" && i + 1 < argc) {
+            args.lateral_model = argv[++i];
         } else if (a == "--vmax" && i + 1 < argc) {
             if (!take_float(i, argc, argv, args.vmax)) return 2;
         } else if (a == "--turn" && i + 1 < argc) {
@@ -276,10 +292,12 @@ int main(int argc, char** argv) {
             args.swap_wheels = true;
         } else if (a == "--no-wait-y") {
             args.no_wait_y = true;
+        } else if (a == "--diagnostic-logs") {
+            args.diagnostic_logs = true;
         } else if (a == "--can-log") {
-            args.can_log = true;
+            can_log_override = true;
         } else if (a == "--no-can-log") {
-            args.can_log = false;
+            can_log_override = false;
         } else {
             std::cerr << "不认识的参数: " << a << "\n";
             usage();
@@ -293,6 +311,7 @@ int main(int argc, char** argv) {
         std::cerr << "速度、力矩、平衡限幅或节拍超出允许范围\n";
         return 2;
     }
-    if (test) return wheel::self_test(args.config);
+    args.can_log = can_log_override.value_or(args.diagnostic_logs);
+    if (test) return wheel::self_test(args.config, args.lateral_model);
     return wheel::run(args);
 }

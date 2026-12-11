@@ -175,7 +175,7 @@ ROLL_IDS = (4, 9)
 LEAN_LEG_IDS = (2, 3, 7, 8)
 # 侧出和回中同一速率。抬起侧的腿在伸直，太快会把车身弹离地面。
 ROLL_RATE_DEG_S = 12.0
-LOG_DIR = RUN_DIR / "logs"
+LOG_DIR = RUN_DIR.parent / "logs" / "diagnostics"
 diag = None
 
 

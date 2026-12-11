@@ -54,6 +54,7 @@ struct Feedback {
     uint8_t fault = 0;
     uint64_t t_pos_ns = 0;
     uint64_t t_rx_ns = 0;
+    uint64_t t_voltage_ns = 0;
 };
 
 struct DecodeResult {
