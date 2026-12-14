@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include <string>
 
 namespace wheel {
@@ -18,7 +19,7 @@ struct Args {
     float hip_torque = 2.f;
     float wheel_torque = 3.f;
     float height_rate = 0.15f;
-    float balance_accel = 8.f;
+    std::optional<float> balance_accel;  // 未指定时，直立稳定区沿用普通轮行的 accel。
     float balance_max = 12.f;
     bool balance_flip = false;
     bool no_balance = false;
@@ -26,6 +27,7 @@ struct Args {
     bool swap_wheels = false;
     bool diagnostic_logs = false;
     bool can_log = false;
+    int can_log_id = 0;
     int wheel_hz = 100;
     int body_hz = 100;
 };

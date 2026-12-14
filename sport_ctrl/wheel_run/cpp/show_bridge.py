@@ -24,7 +24,10 @@ import pose  # noqa: E402
 from roulade_policy import RouladePolicy  # noqa: E402
 from wheel_drive import (  # noqa: E402
     HEAD_PITCH_ID,
+    HEAD_ROLL_ID,
+    HEAD_YAW_ID,
     NECK_PITCH_ID,
+    POSE_CONFIG,
     DuckVolume,
     Gamepad,
     HeadLook,
@@ -81,6 +84,67 @@ def _meas_deg(bus: _Bus, can: int, fallback: float) -> float:
     return math.degrees(state.position)
 
 
+class _ServoLog:
+    """轮流只读三路串口编码器；不让 socket 循环等待舵机响应。"""
+
+    def __init__(self, mouth: Mouth) -> None:
+        self.mouth = mouth
+        self.active = threading.Event()
+        self.stop = threading.Event()
+        self.lock = threading.Lock()
+        self.samples: dict[int, tuple[float, int]] = {}
+        self.axes: list[tuple[int, int, int, int]] = []
+        self.thread: threading.Thread | None = None
+        if mouth.bus is None or mouth.ctrl is None:
+            return
+        try:
+            neck = pose.load_config(POSE_CONFIG).get("neck") or {}
+            for name, joint_id in (("yaw", HEAD_YAW_ID), ("roll", HEAD_ROLL_ID)):
+                spec = neck.get(name) or {}
+                self.axes.append((joint_id, int(spec.get("id", joint_id)),
+                                  int(spec.get("center_raw", 2048)),
+                                  1 if int(spec.get("direction", 1)) >= 0 else -1))
+            cfg = mouth.ctrl.configs["mouth"]
+            self.axes.append((15, cfg.servo_id, cfg.center_raw, cfg.direction))
+        except Exception as exc:
+            print(f"串口关节日志未启动：{exc}", flush=True)
+            return
+        self.thread = threading.Thread(target=self._run, name="servo-log", daemon=True)
+        self.thread.start()
+
+    def _run(self) -> None:
+        from bus_servo import ADDR_PRESENT_POSITION
+
+        idx = 0
+        retry_at = [0.0] * len(self.axes)
+        while not self.stop.is_set():
+            if self.active.is_set():
+                axis = idx
+                idx = (idx + 1) % len(self.axes)
+                if time.monotonic() >= retry_at[axis] and self.mouth.io_lock.acquire(blocking=False):
+                    joint_id, servo_id, center, direction = self.axes[axis]
+                    try:
+                        raw = self.mouth.bus.read_u16(servo_id, ADDR_PRESENT_POSITION) & 0x0FFF
+                        sample = ((raw - center) * direction * 360.0 / 4096.0, time.monotonic_ns())
+                        with self.lock:
+                            self.samples[joint_id] = sample
+                    except Exception:
+                        # 单路掉线时少占串口；保持原采样时间。
+                        retry_at[axis] = time.monotonic() + 0.5
+                    finally:
+                        self.mouth.io_lock.release()
+            self.stop.wait(0.04)
+
+    def lines(self) -> list[str]:
+        with self.lock:
+            return [f"S {joint_id} {deg:.3f} {stamp}" for joint_id, (deg, stamp) in self.samples.items()]
+
+    def close(self) -> None:
+        self.stop.set()
+        if self.thread is not None:
+            self.thread.join()
+
+
 def main() -> int:
     if len(sys.argv) < 3:
         print("用法: show_bridge.py <socket> <pose_config.yaml> [--rt-lateral]", flush=True)
@@ -134,6 +198,7 @@ def main() -> int:
                 return 1
             time.sleep(0.1)
     link = _Link(raw)
+    servo_log = _ServoLog(mouth)
     print("已接上轮行程序。卸力时可以按 RB 做头部表演。", flush=True)
 
     def drop_head() -> None:
@@ -225,6 +290,10 @@ def main() -> int:
                     bus_v = float(parts[1])
                     batt_pct = float(parts[2])
 
+            if phase in ("slew", "settle", "drive", "lateral", "unload"):
+                servo_log.active.set()
+            else:
+                servo_log.active.clear()
             if phase == "wait":
                 if homing:
                     cancel_home = True
@@ -334,6 +403,7 @@ def main() -> int:
             was_skill = skill_on
 
             reply = [f"E {phase_epoch}", "W 0", f"H {int(homing or looking or skill_on or g_on or mouth_was_down)}"]
+            reply.extend(servo_log.lines())
             if current is not None:
                 reply.append(
                     f"F {float(current.fb.get('yaw', 0.0)):.3f} {float(current.fb.get('roll', 0.0)):.3f}"
@@ -364,6 +434,7 @@ def main() -> int:
                 led.set_battery(batt_pct)
             raw.sendall(("\n".join(reply) + "\n.\n").encode())
     finally:
+        servo_log.close()
         drop_head()
         try:
             mouth.close()

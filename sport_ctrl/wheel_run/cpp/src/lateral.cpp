@@ -1,5 +1,7 @@
 #include "wheel/lateral.hpp"
 
+#include "wheel/math.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -14,6 +16,35 @@ constexpr size_t kWeights = 450 + 512 * 226 + 256 * 513 + 128 * 257 + 10 * 129;
 bool finite(float x) { return std::isfinite(x); }
 
 }  // namespace
+
+void LateralMotion::reset(const std::array<float, 8>& measured) {
+    start = leg = measured;
+    authority = 0.f;
+}
+
+LateralAction LateralMotion::step(const LateralAction& requested, uint64_t elapsed_ns) {
+    constexpr float dt = static_cast<float>(kLateralFrameNs) * 1e-9f;
+    authority = smootherstep(static_cast<float>(elapsed_ns) / static_cast<float>(kLateralBlendNs));
+    LateralAction applied{};
+    for (int i = 0; i < 8; ++i) {
+        const float target = pose_angle(start[i], lateral_leg_target(i, requested[i]), authority);
+        leg[i] = ramp(leg[i], target, kLateralLegSpeed, dt);
+        applied[i] = std::clamp(lateral_leg_observation(i, leg[i]) / kLateralScale[i], -1.f, 1.f);
+    }
+    // 策略继续推理两路踝动作便于对照，但下发与历史回填都为零。
+    return applied;
+}
+
+LateralAccelEvent LateralAccelGuard::step(float magnitude, uint64_t now) {
+    // IMU 有效性另行检查；极端冲击/近失重仍立即终止，普通越界需要持续。
+    if (!finite(magnitude) || magnitude <= 3.f || magnitude >= 23.f) return LateralAccelEvent::Impact;
+    if (lateral_accel_quiet(magnitude)) {
+        transient_since = 0;
+        return LateralAccelEvent::Ok;
+    }
+    if (!transient_since || now < transient_since) transient_since = now;
+    return now - transient_since >= kLateralAccelTripNs ? LateralAccelEvent::Sustained : LateralAccelEvent::Ok;
+}
 
 int LateralGate::step(uint64_t now, float axis, bool eligible, bool side_mode) {
     if (!eligible || !finite(axis)) {
@@ -152,6 +183,62 @@ int lateral_self_test(const std::string& path) {
           !lateral_packet_valid(10, 11 + kLateralDeadlineNs, 8, 8, false) &&
           !lateral_packet_valid(10, 11, 8, 9, false) && !lateral_packet_valid(10, 11, 8, 8, true),
           "过期、B 边沿和停止状态撤销旧帧");
+    check(lateral_policy_allowed(true, true, false, false) &&
+          !lateral_policy_allowed(false, true, false, false) &&
+          !lateral_policy_allowed(true, false, false, false) &&
+          !lateral_policy_allowed(true, true, true, false) &&
+          !lateral_policy_allowed(true, true, false, true), "轮腿共用策略许可，退出时禁止非零轮速");
+    check(lateral_tilt_allowed(-.936f, .351f, true) && !lateral_tilt_allowed(-.936f, .351f, false) &&
+          lateral_tilt_allowed(-.5f, .866f, true) && !lateral_tilt_allowed(-.49f, .872f, true) &&
+          !lateral_tilt_allowed(NAN, .2f, true), "运行采用训练 60° 倾角阈值，进出仍需较直立");
+    constexpr std::array<float, 8> motor_home{0, 0, -.49f, -.444f, 0, 0, .49f, .444f};
+    for (int i = 0; i < 8; ++i) {
+        const auto goal = lateral_leg_target(i, 1.f);
+        check(lateral_leg_target(i, 0.f) == motor_home[i] && lateral_leg_target(i, 9.f) == goal &&
+              lateral_leg_observation(i, motor_home[i]) == 0.f &&
+              std::fabs(lateral_leg_observation(i, goal) - kLateralScale[i]) < 1e-6f,
+              "腿目标和观测共用训练零位、动作缩放和实机镜像");
+    }
+    check(kLateralId[12] == 1 && kLateralId[13] == 6 &&
+          lateral_wheel_request(0, .5f) == -5.f && lateral_wheel_request(1, .5f) == 5.f &&
+          lateral_wheel_request(0, -3.f) == 20.f && lateral_wheel_request(1, -3.f) == -20.f,
+          "日志中的双轮模型请求使用训练缩放和 CAN 1/6 方向");
+    LateralAccelGuard guard;
+    constexpr uint64_t ms = 1000000;
+    auto accel_at = [&](float a, uint64_t t) { return guard.step(a, t * ms); };
+    check(accel_at(4.88f, 20) == LateralAccelEvent::Ok &&
+          accel_at(9.8f, 40) == LateralAccelEvent::Ok &&
+          accel_at(15.49f, 60) == LateralAccelEvent::Ok &&
+          accel_at(17.39f, 179) == LateralAccelEvent::Ok &&
+          accel_at(17.39f, 180) == LateralAccelEvent::Sustained &&
+          accel_at(9.8f, 200) == LateralAccelEvent::Ok &&
+          accel_at(20.90f, 220) == LateralAccelEvent::Ok &&
+          accel_at(24.f, 240) == LateralAccelEvent::Impact &&
+          accel_at(2.f, 260) == LateralAccelEvent::Impact,
+          "历史加速度尖峰不立即退出，持续越界、极端冲击与近失重仍中断");
+    LateralMotion motion;
+    auto measured = motor_home;
+    measured[1] += .02f;
+    motion.reset(measured);
+    LateralAction kick{};
+    kick[1] = 1.f;
+    kick[8] = -1.697f;  // 旧版实机首帧 CAN 1 +16.97 / CAN 6 -6.88 rad/s。
+    kick[9] = -.688f;
+    const auto initial = motion.step(kick, 0);
+    check(motion.leg == measured && initial[8] == 0.f && initial[9] == 0.f,
+          "从实测关节角与零轮速无跳变接管");
+    const auto first_applied = motion.step(kick, kLateralFrameNs);
+    check(std::fabs(motion.leg[1] - measured[1]) < .001f && first_applied[8] == 0.f && first_applied[9] == 0.f,
+          "重放实机首帧时保留腿部渐入，屏蔽非零轮速");
+    bool wheels_masked = true;
+    for (uint64_t t = 2 * kLateralFrameNs; t <= 60 * kLateralBlendNs; t += kLateralFrameNs) {
+        const auto applied = motion.step(kick, t);
+        wheels_masked &= applied[8] == 0.f && applied[9] == 0.f;
+        kick[8] = -kick[8];
+        kick[9] = -kick[9];
+    }
+    check(wheels_masked && motion.authority == 1.f && motion.leg[1] == lateral_leg_target(1, 1.f),
+          "渐入完成后照常执行腿部目标，正反向模型轮速始终不执行");
     LateralActor actor;
     LateralSense sense;
     sense.gyro[0] = 1;
@@ -187,6 +274,13 @@ int lateral_self_test(const std::string& path) {
         actor.reset();
         check(actor.step(sense, .15f, action_left) && action_left[1] == 1.f && action_left[5] == -1.f &&
               actor.observe(sense, .15f)[201] == 1.f, "腿动作按训练裁剪，并回填上拍裁剪值");
+        check(std::fabs(lateral_wheel_request(0, action_left[8]) + 1.866231f) < .02f &&
+              std::fabs(lateral_wheel_request(1, action_left[9]) - 5.697393f) < .02f,
+              "部署模型的两路非零踝动作仍可诊断");
+        actor.remember_applied(first_applied);
+        const auto masked_obs = actor.observe(sense, .15f);
+        check(masked_obs[208] == 0.f && masked_obs[209] == 0.f,
+              "屏蔽后的零轮速动作写入下一策略帧的历史");
     }
     return failed;
 }

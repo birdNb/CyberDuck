@@ -5,6 +5,9 @@
 namespace wheel {
 
 constexpr uint64_t kPitchFreshNs = 60000000ull;
+constexpr float kPitchSpeedSmoothS = 0.02f;
+constexpr float kPitchGuardAccel = 8.f;
+constexpr uint64_t wheel_cmd_period_ns(bool balanced) { return balanced ? 50000000ull : 100000000ull; }
 
 struct PitchImu {
     float gyro[3]{};
@@ -49,7 +52,17 @@ struct PitchDriveGuard {
     float update(bool enabled, const PitchEstimate& tilt);
 };
 
+struct PitchWheelProfile {
+    float accel = 0.f;
+    float smooth = 0.f;
+    bool limit_output = false;
+};
+
 float pitch_hip_step(float current, float target, float max_angle, float dt, bool torque_limited);
+float pitch_wheel_response_scale(const PitchEstimate& tilt);
+PitchWheelProfile pitch_wheel_profile(float drive_accel, float balance_cap, float drive_smooth, float response_scale);
+float pitch_forward_brake_scale(const PitchEstimate& tilt);
+float pitch_wheel_accel_limit(float limit, float speed, float target, float forward_brake_scale);
 bool pitch_can_arm(const PitchEstimate& tilt);
 const char* pitch_mode_text(PitchMode mode);
 int pitch_self_test();

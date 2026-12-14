@@ -72,7 +72,7 @@ using motor::ht::Feedback;
 using motor::ht::Frame;
 
 std::unique_ptr<Bus> open_motor_bus(const Args& args) {
-    return std::make_unique<Bus>(args.iface, motor::ht::Trace{can_log_tx, can_log_rx},
+    return std::make_unique<Bus>(args.iface, motor::ht::Trace{can_log_tx, can_log_rx, can_log_tx_error},
                                  setup_script_path(args.config));
 }
 
@@ -105,6 +105,7 @@ struct ShowCmd {
     bool has_servo = false;
     float servo_yaw = 0;
     float servo_roll = 0;
+    std::array<TimedValue, 3> servo_log_pos{};  // 逻辑 ID 13、14、15，独立于策略的 F 帧。
     uint16_t mask = 0;
     float deg[16]{};
     float vel[16]{};
@@ -138,6 +139,7 @@ struct LateralFrame {
     bool running = false;
     bool send_pos = false;
     std::array<float, 8> pos{};
+    LateralLogSample log;
 };
 
 struct LateralRun {
@@ -145,9 +147,12 @@ struct LateralRun {
     uint64_t started = 0;
     uint64_t brake_after = 0;
     uint64_t stable_since = 0;
+    uint64_t next_report = 0;
     std::array<float, 8> return_pos{};
     std::array<float, 4> held_head{};
     float command_y = 0.f;
+    LateralMotion motion;
+    LateralAccelGuard accel_guard;
     LateralFrame frame{};
 };
 
@@ -310,6 +315,7 @@ struct State {
     std::atomic<bool> lateral_hold_lost{false};
     Slot slot[16]{};
     Feedback fb[16]{};
+    std::array<TimedValue, 2> wheel_sent{};  // mu_fb，左/右，前进为正。
     PadSnap pad{};
     ImuSnap imu_snap{};
     Job job{};
@@ -343,8 +349,11 @@ struct State {
     std::atomic<uint32_t> hip_bits{0};
     std::atomic<uint32_t> pitch_rate_bits{0};
     std::atomic<uint32_t> pitch_speed_bits{0};
+    std::atomic<uint32_t> pitch_response_bits{0};
+    std::atomic<uint32_t> pitch_brake_bits{0};
     std::atomic<uint32_t> wheel_accel_bits{0};
     std::atomic<bool> pitch_ready{false};
+    std::atomic<bool> pitch_valid{false};
     std::atomic<bool> pitch_accel_used{false};
     std::atomic<PitchMode> pitch_mode{PitchMode::Off};
     std::atomic<uint64_t> pitch_hb_ns{0};
@@ -845,6 +854,8 @@ void* body_thread(void* arg) {
             const bool enabled = s->balance_on.load() && !skill;
             float speed_scale = skill ? 1.f : guard.update(enabled, pitch);
             const bool active = enabled && guard.mode == PitchMode::Active;
+            const float response_scale = active ? pitch_wheel_response_scale(pitch) : 0.f;
+            const float brake_scale = active ? pitch_forward_brake_scale(pitch) : 1.f;
             const bool correct = enabled && pitch.valid && pitch.upright && guard.mode != PitchMode::ImuLost;
             const float target_hip = correct ? lqr.command(pitch.pitch, pitch.rate, s->args.balance_flip) : 0.f;
             const float hip_limit = (enabled || hip != 0.f) ? s->args.hip_torque : s->args.torque;
@@ -935,7 +946,10 @@ void* body_thread(void* arg) {
             store_f(s->pitch_rate_bits, rad2deg(pitch.rate));
             store_f(s->hip_bits, rad2deg(hip));
             store_f(s->pitch_speed_bits, speed_scale);
+            store_f(s->pitch_response_bits, response_scale);
+            store_f(s->pitch_brake_bits, brake_scale);
             s->pitch_ready.store(lqr.valid && !skill && pitch_can_arm(pitch));
+            s->pitch_valid.store(!skill && pitch.valid);
             s->pitch_accel_used.store(pitch.using_accel);
             s->pitch_mode.store(skill ? PitchMode::Off : guard.mode);
             s->pitch_hb_ns.store(sense_ns);
@@ -975,23 +989,34 @@ void* wheel_thread(void* arg) {
             const float spin = s->args.lateral_model.empty() ? pad.spin : 0.f;
             WheelPair tgt = wheel_targets(pad.fwd, pad.turn, spin, cap, s->args.turn * scale, s->args.spin * scale);
             ShowCmd show = copy_show(s);
-            if (show_live(s, show) && show.lock_wheels) tgt.left = tgt.right = 0;
+            const bool show_lock = show_live(s, show) && show.lock_wheels;
+            if (show_lock) tgt.left = tgt.right = 0;
             if (s->getup_on.load()) tgt.left = tgt.right = 0;
             const uint64_t drive_t0 = s->drive_t0_ns.load();
             if (t0 < drive_t0 || t0 - drive_t0 < static_cast<uint64_t>(kSpeedArmS * 1e9f)) tgt.left = tgt.right = 0;
-            float accel_limit = s->args.accel;
+            PitchWheelProfile response{s->args.accel, s->args.smooth, false};
+            float brake_scale = 1.f;
             if (balanced) {
                 const uint64_t pitch_hb = s->pitch_hb_ns.load();
-                const float speed_scale = pitch_hb != 0 && !age_exceeds(t0, pitch_hb, 100000000ull) &&
-                                          s->pitch_mode.load() == PitchMode::Active
-                                              ? load_f(s->pitch_speed_bits) : 0.f;
+                const bool ready = pitch_hb != 0 && !age_exceeds(t0, pitch_hb, 100000000ull) &&
+                                   s->pitch_mode.load() == PitchMode::Active;
+                const float speed_scale = ready ? load_f(s->pitch_speed_bits) : 0.f;
+                const bool valid_input = pad.connected && !pad.bogus && !show_lock;
+                if (ready && valid_input) brake_scale = load_f(s->pitch_brake_bits);
                 tgt.left *= speed_scale;
                 tgt.right *= speed_scale;
-                accel_limit = std::min(accel_limit, s->args.balance_accel);
+                // 直立且不限速时和普通轮行同一斜坡/低通；姿态、髋饱和或输入异常时沿用保护斜坡。
+                const float authority = ready && valid_input && speed_scale == 1.f
+                                            ? load_f(s->pitch_response_bits)
+                                            : 0.f;
+                response = pitch_wheel_profile(s->args.accel, s->args.balance_accel.value_or(s->args.accel),
+                                               s->args.smooth, authority);
             }
             const float prev_l = left.speed, prev_r = right.speed;
-            left.update(tgt.left, accel_limit, s->args.smooth, dt, balanced);
-            right.update(tgt.right, accel_limit, s->args.smooth, dt, balanced);
+            left.update(tgt.left, pitch_wheel_accel_limit(response.accel, prev_l, tgt.left, brake_scale),
+                        response.smooth, dt, response.limit_output);
+            right.update(tgt.right, pitch_wheel_accel_limit(response.accel, prev_r, tgt.right, brake_scale),
+                         response.smooth, dt, response.limit_output);
             common_accel = 0.5f * ((left.speed - prev_l) + (right.speed - prev_r)) / dt;
         }
         auto set_wheel = [&](int id, float spd) {
@@ -1139,6 +1164,7 @@ void* can_thread(void* arg) {
     uint64_t last_wheel_q = 0;
     uint64_t last_wheel_cmd = 0;
     uint64_t last_volt_q = 0;
+    uint64_t last_idle_diag_q = 0;
     uint64_t last_stop_burst_ns = 0;
     uint64_t next_bulk_pos_ns = 0;
     int stop_rounds_left = 0;
@@ -1146,9 +1172,10 @@ void* can_thread(void* arg) {
     std::array<HoldGuard, 16> guards{};
     CanLinkWatch link_watch;
     uint32_t previous_phase = PhBoot;
-    unsigned lateral_group = 0;
+    LateralFrame lateral_cycle;
+    bool lateral_zero_ok = false;
+    unsigned lateral_query_wheel = 0;
     uint64_t next_lateral_wheel_ns = 0;
-    constexpr uint64_t kWheelCmdPeriodNs = 100000000ull;  // 轮速最多 10 Hz，防止 PCAN 缓冲爆掉
     constexpr uint64_t kVoltPeriodNs = 500000000ull;      // 12 号电压 2 Hz
     constexpr uint64_t kBulkPosPeriodNs = 20000000ull;   // 静态保持和策略命令不重复刷到 100 Hz
     struct Track {
@@ -1164,10 +1191,17 @@ void* can_thread(void* arg) {
     auto fail = [&](bool ok) {
         if (!ok) s->tx_fail.fetch_add(1, std::memory_order_relaxed);
     };
+    auto send_velocity = [&](int id, float motor_vel) {
+        if (!s->bus->send_velocity(id, motor_vel)) return false;
+        const auto stamp = mono_ns();
+        Lock lk(s->mu_fb);
+        s->wheel_sent[id == s->left_id ? 0 : 1] = {motor_vel * wheel_sign(id), stamp};
+        return true;
+    };
     auto send_zero_pair = [&]() {
         bool both = true;
         for (int id : {s->left_id, s->right_id}) {
-            const bool sent = (s->online & bit(id)) && s->bus->send_velocity(id, 0.f);
+            const bool sent = (s->online & bit(id)) && send_velocity(id, 0.f);
             fail(sent);
             both &= sent;
         }
@@ -1196,6 +1230,9 @@ void* can_thread(void* arg) {
             pace(next, s->can_period_ns, &s->late_can);
             continue;
         }
+        // 用 CAN 的计划节拍分频，避免 100 Hz 下用实测间隔比较时因唤醒抖动漏掉整拍。
+        const uint64_t slot_ns = static_cast<uint64_t>(next.tv_sec) * 1000000000ull +
+                                 static_cast<uint64_t>(next.tv_nsec) - s->can_period_ns;
         if (ph != previous_phase) {
             guards = {};
             next_bulk_pos_ns = 0;
@@ -1206,15 +1243,14 @@ void* can_thread(void* arg) {
                 (ph == PhStop && (previous_phase == PhDrive || previous_phase == PhSlew ||
                                   previous_phase == PhSettle || previous_phase == PhUnload))) {
                 if (send_zero_pair() && ph == PhUnload) s->unload_brake_ns.store(mono_ns());
-                last_wheel_cmd = t0;
+                last_wheel_cmd = slot_ns;
             }
-            lateral_group = 0;
+            lateral_cycle = {};
+            lateral_zero_ok = false;
+            lateral_query_wheel = 0;
             next_lateral_wheel_ns = 0;
             previous_phase = ph;
         }
-        // 用 CAN 的计划节拍分频，避免 100 Hz 下用实测间隔比较时因唤醒抖动漏掉整拍。
-        const uint64_t slot_ns = static_cast<uint64_t>(next.tv_sec) * 1000000000ull +
-                                 static_cast<uint64_t>(next.tv_nsec) - s->can_period_ns;
         const bool bulk_pos_due = slot_ns >= next_bulk_pos_ns;
         if (bulk_pos_due) next_bulk_pos_ns = slot_ns + kBulkPosPeriodNs;
         bool estop = s->estop.load() != 0;
@@ -1315,25 +1351,33 @@ void* can_thread(void* arg) {
             const bool held = lateral_stick_held(lateral.direction, pad.spin, pad.side_mode, pad.connected && !pad.bogus);
             if (lateral.stamp && lateral.direction != 0 && (!valid || !held))
                 s->lateral_hold_lost.store(true);
-            // 侧移时双轮只接收零速度；模型的两个踝动作不进入 CAN 实时帧。
-            bool zero_sent = true;
-            if (slot_ns >= next_lateral_wheel_ns) {
-                zero_sent = send_zero_pair();
-                if (!zero_sent) s->lateral_tx_failed.store(true);
-                next_lateral_wheel_ns = slot_ns + kLateralFrameNs;
-            }
-            const bool allow_policy = held && !s->lateral_hold_lost.load() && !s->lateral_tx_failed.load();
-            auto sent = [&](bool ok) {
+            const auto allowed = [&] {
+                return lateral_policy_allowed(valid, held, s->lateral_hold_lost.load(), s->lateral_tx_failed.load());
+            };
+            const auto sent = [&](bool ok) {
                 fail(ok);
                 if (!ok) s->lateral_tx_failed.store(true);
+                return ok;
             };
-            // 每 10 ms 只发四路，20 ms 覆盖八路腿；松开 RT 或摇杆时本拍就切断策略帧。
-            if (zero_sent && valid && lateral.send_pos && (lateral.direction == 0 || allow_policy)) {
-                const int start = 4 * (lateral_group++ % 2);
+            const bool first_half = slot_ns >= next_lateral_wheel_ns;
+            if (first_half) {
+                // 两个 CAN 时隙使用同一份 50 Hz 策略帧；失能判定仍每 10 ms 取最新状态。
+                lateral_cycle = lateral;
+                // 横移接管、执行、回位全程发零速，不执行模型的踝动作。
+                lateral_zero_ok = send_zero_pair();
+                if (!lateral_zero_ok) s->lateral_tx_failed.store(true);
+                next_lateral_wheel_ns = slot_ns + kLateralFrameNs;
+            }
+            // 进入/退出的两组腿从下一组首拍同步，不能在后半拍重用已撤销的步态目标。
+            const bool same_mode = lateral.direction == lateral_cycle.direction && lateral.running == lateral_cycle.running;
+            if (lateral_zero_ok && valid && same_mode && lateral.send_pos && lateral_cycle.send_pos &&
+                (lateral.direction == 0 || allowed())) {
+                const int start = first_half ? 0 : 4;
                 for (int i = start; i < start + 4; ++i) {
                     const int id = kLateralId[i];
-                    sent(send_body_position(s, guards[id], id, lateral.pos[i], lateral.running ? 4.f : 1.f,
-                                            std::min(s->args.torque, 2.f), false));
+                    if (!sent(send_body_position(s, guards[id], id, lateral_cycle.pos[i],
+                                                 lateral.running ? kLateralLegSpeed : 1.f,
+                                                 std::min(s->args.torque, kLateralEffort), false))) break;
                 }
             }
         } else if (ph == PhDrive) {
@@ -1377,22 +1421,27 @@ void* can_thread(void* arg) {
             bool wheel_stale = age_exceeds(mono_ns(), wh, 150000000ull);
             float vel = 0.f;
             if (ph == PhDrive && !estop && !wheel_stale && sl.kind == 2) vel = sl.vel;
-            fail(s->bus->send_velocity(id, vel));
+            fail(send_velocity(id, vel));
         };
-        // 轮速指令封顶 10 Hz（左右各一帧），其余节拍留给身体位置和状态回包。
-        // wait/stop 阶段不再刷轮速，避免总线空转占满。
-        if (active && ph != PhLateral && !wheels_quiet && t0 - last_wheel_cmd >= kWheelCmdPeriodNs) {
+        // 自平衡 20 Hz、常规轮行 10 Hz；保持状态轮询预算，wait/stop 不刷轮速。
+        const bool balanced = ph == PhDrive && !skill && s->balance_on.load();
+        if (active && ph != PhLateral && !wheels_quiet && slot_ns - last_wheel_cmd >= wheel_cmd_period_ns(balanced)) {
             if (ph == PhUnload) {
                 if (send_zero_pair() && !s->unload_brake_ns.load()) s->unload_brake_ns.store(mono_ns());
             } else {
                 send_wheel(s->left_id);
                 send_wheel(s->right_id);
             }
-            last_wheel_cmd = t0;
+            last_wheel_cmd = slot_ns;
         }
         // 只有真正在出力的运动阶段才查轮/身体状态；wait/stop 只保留采样口。
-        const uint64_t wheel_q_period = ph == PhLateral ? 40000000ull : 100000000ull;
-        if (active && !wheels_quiet && t0 - last_wheel_q >= wheel_q_period) {
+        if (ph == PhLateral && !wheels_quiet) {
+            // 左右交替查询，每路 50 Hz；每个 CAN 时隙只新增一条轮状态请求。
+            const int id = kLateralId[12 + lateral_query_wheel];
+            if (s->online & bit(id)) fail(s->bus->send_status(id));
+            lateral_query_wheel ^= 1;
+            last_wheel_q = t0;
+        } else if (active && !wheels_quiet && t0 - last_wheel_q >= 100000000ull) {
             if (s->online & bit(s->left_id)) fail(s->bus->send_status(s->left_id));
             if (s->online & bit(s->right_id)) fail(s->bus->send_status(s->right_id));
             last_wheel_q = t0;
@@ -1416,6 +1465,11 @@ void* can_thread(void* arg) {
             if (!(want & bit(id))) continue;
             fail(s->bus->send_status(id));
             --sample_budget;
+        }
+        // 单电机诊断时在卸力待机 1 Hz 发只读状态查询，不切控制模式，不分走驾驶的轮询预算。
+        if (ph == PhWait && s->args.can_log && s->args.can_log_id && t0 - last_idle_diag_q >= 1000000000ull) {
+            fail(s->bus->send_status(s->args.can_log_id));
+            last_idle_diag_q = t0;
         }
         // 只问 12 号 0x0F 母线电压，2 Hz，wait/drive 都读，供电量灯和策略 CSV。
         if ((s->online & bit(kBattVoltId)) && t0 - last_volt_q >= kVoltPeriodNs) {
@@ -1751,6 +1805,67 @@ const char* phase_name(uint32_t ph) {
     }
 }
 
+MotionLogSample motion_log_sample(State* s) {
+    MotionLogSample m;
+    const uint32_t ph = s->phase.load();
+    m.phase = phase_name(ph);
+    std::array<Feedback, 16> fb;
+    {
+        Lock lk(s->mu_fb);
+        std::copy_n(s->fb, fb.size(), fb.begin());
+        m.wheel_sent = s->wheel_sent;
+    }
+    const auto show = copy_show(s);
+    const auto pad = copy_pad(s);
+    const uint64_t pitch_hb = s->pitch_hb_ns.load();
+    m.now_ns = mono_ns();
+    for (int id = 1; id <= 12; ++id) m.joint_pos[id - 1] = {fb[id].position, fb[id].t_pos_ns};
+    std::copy(show.servo_log_pos.begin(), show.servo_log_pos.end(), m.joint_pos.begin() + 12);
+    const auto fresh = [&](uint64_t stamp, uint64_t max_age) {
+        return stamp && stamp <= m.now_ns && m.now_ns - stamp <= max_age;
+    };
+    const auto& battery = fb[kBattVoltId];
+    if (battery.voltage > 5.f && fresh(battery.t_voltage_ns, 2000000000ull)) m.voltage = battery.voltage;
+    const std::array<int, 2> wheels{s->left_id, s->right_id}, hips{3, 8};
+    for (std::size_t i = 0; i < wheels.size(); ++i) {
+        const int wheel = wheels[i];
+        if (fresh(fb[wheel].t_pos_ns, 300000000ull)) m.wheel_fb[i] = fb[wheel].velocity * wheel_sign(wheel);
+        if (fresh(fb[hips[i]].t_pos_ns, 300000000ull)) m.hip_torque[i] = fb[hips[i]].torque;
+    }
+    m.fwd = pad.fwd;
+    m.turn = pad.turn;
+    m.tx_fail = s->tx_fail.load();
+    if (ph == PhDrive) {
+        m.cmd_l = load_f(s->cmd_l_bits);
+        m.cmd_r = load_f(s->cmd_r_bits);
+        m.cmd_accel = load_f(s->wheel_accel_bits);
+        m.balance = s->balance_on.load() != 0;
+        if (fresh(pitch_hb, 100000000ull)) {
+            m.pitch_mode = static_cast<unsigned>(s->pitch_mode.load());
+            m.hip_deg = load_f(s->hip_bits);
+            m.hip_frozen = s->hip_frozen.load() != 0;
+            if (s->pitch_valid.load()) {
+                m.pitch_deg = load_f(s->lean_bits);
+                m.pitch_rate_deg_s = load_f(s->pitch_rate_bits);
+                m.accel_fusion = s->pitch_accel_used.load();
+            }
+            if (m.balance) {
+                m.speed_scale = load_f(s->pitch_speed_bits);
+                m.forward_brake_scale = load_f(s->pitch_brake_bits);
+            }
+        }
+        Lock lk(s->mu_cmd);
+        for (std::size_t i = 0; i < hips.size(); ++i) {
+            const auto& slot = s->slot[hips[i]];
+            if (slot.kind == 1) m.hip_target[i] = slot.pos;
+        }
+    } else if (ph == PhLateral) {
+        Lock lk(s->mu_cmd);
+        m.lateral = s->lateral_frame.log;
+    }
+    return m;
+}
+
 int write_packet(int fd, const char* data, size_t n) {
     size_t off = 0;
     while (off < n) {
@@ -1802,6 +1917,16 @@ void apply_show_line(ShowCmd& cmd, const char* line) {
             cmd.has_servo = true;
             cmd.servo_yaw = yaw;
             cmd.servo_roll = roll;
+        }
+        return;
+    }
+    if (std::strncmp(line, "S ", 2) == 0) {
+        int id = 0;
+        float deg = 0.f;
+        unsigned long long stamp = 0;
+        if (std::sscanf(line, "S %d %f %llu", &id, &deg, &stamp) == 3 && id >= 13 && id <= 15 &&
+            std::isfinite(deg) && stamp != 0 && stamp <= mono_ns()) {
+            cmd.servo_log_pos[id - 13] = {deg2rad(deg), stamp};
         }
         return;
     }
@@ -2206,9 +2331,10 @@ bool tick_lateral(State* s, const PadSnap& pad, uint32_t ph) {
     }
     const float gxy = std::hypot(imu.projected[0], imu.projected[1]);
     const float gyro = std::hypot(imu.gyro[0], imu.gyro[1], imu.gyro[2]);
-    const bool upright = imu.ok && imu.stamp_ns && !age_exceeds(now, imu.stamp_ns, kPitchFreshNs) &&
-                         imu.projected[2] < -.85f && gxy < .35f && gyro < 4.f &&
-                         imu.accel_m_s2 > 6.f && imu.accel_m_s2 < 14.f;
+    const bool imu_valid = imu.ok && imu.stamp_ns && !age_exceeds(now, imu.stamp_ns, kPitchFreshNs) &&
+                           std::isfinite(imu.accel_m_s2) && gyro < 4.f;
+    const bool quiet_accel = lateral_accel_quiet(imu.accel_m_s2);
+    const bool upright = imu_valid && quiet_accel && lateral_tilt_allowed(imu.projected[2], gxy, false);
     const bool still = std::fabs(fb[12].velocity) < .5f && std::fabs(fb[13].velocity) < .5f;
     const bool neutral = lateral_manual_centered(pad);
     auto& run = s->lateral_run;
@@ -2253,7 +2379,8 @@ bool tick_lateral(State* s, const PadSnap& pad, uint32_t ph) {
             s->lateral_frame = run.frame;
         }
         s->show_epoch.fetch_add(1);
-        std::printf("横移：%s。双轮锁零速，先过渡到训练站姿；松开 RT 或右摇杆退出。\n", dir > 0 ? "左" : "右");
+        std::printf("横移：%s。双轮锁零速，过渡到训练站姿后接管八路腿；松开 RT 或右摇杆退出。\n",
+                    dir > 0 ? "左" : "右");
         return true;
     }
 
@@ -2268,14 +2395,19 @@ bool tick_lateral(State* s, const PadSnap& pad, uint32_t ph) {
         float pos = fb[i].position;
         if (i == 10 || i == 11)
             pos = show.has_servo ? deg2rad(i == 10 ? show.servo_yaw : show.servo_roll) : run.held_head[i - 8];
-        if (i < 12)
-            sense.relative_pos[i] = (pos - (i < 8 ? lateral_home_motor(i) : run.held_head[i - 8])) * kLateralSign[i];
+        if (i < 8) sense.relative_pos[i] = lateral_leg_observation(i, pos);
+        else if (i < 12) sense.relative_pos[i] = (pos - run.held_head[i - 8]) * kLateralSign[i];
         sense.joint_vel[i] = fb[i].velocity * kLateralSign[i];
     }
     // 实机外壳采用自己的头颈保持角；观测用该保持位的相对量，不把不同的绝对安装角喂给模型。
     const bool head_still = std::all_of(sense.relative_pos.begin() + 8, sense.relative_pos.end(),
                                         [](float q) { return std::fabs(q) < .16f; });
-    const bool timed_out = now - run.started > (run.mode == LateralRun::Approach ? 6000000000ull : 20000000000ull);
+    const bool running = run.mode == LateralRun::Run;
+    const bool attitude_ok = imu_valid && lateral_tilt_allowed(imu.projected[2], gxy, running);
+    const bool timed_out = run.mode == LateralRun::Approach && now - run.started > 6000000000ull;
+    const auto accel_event = run.accel_guard.step(imu.accel_m_s2, now);
+    frame.log.requested.reset();
+    frame.log.applied.reset();
     auto recover = [&](const char* reason) {
         std::printf("横移：%s，停止推理并刹轮，停稳后回轮行姿态。\n", reason);
         run.mode = LateralRun::Recover;
@@ -2283,18 +2415,25 @@ bool tick_lateral(State* s, const PadSnap& pad, uint32_t ph) {
         run.stable_since = 0;
         frame.direction = 0;
         frame.running = false;
+        frame.send_pos = false;
         s->lateral.reset();
     };
     if (run.mode != LateralRun::Recover &&
-        (!held || !fresh || !upright || !head_still || timed_out || s->lateral_tx_failed.load() ||
-         s->lateral_hold_lost.load())) {
+        (!held || !fresh || !attitude_ok || accel_event != LateralAccelEvent::Ok ||
+         !head_still || timed_out || s->lateral_tx_failed.load() || s->lateral_hold_lost.load())) {
         const char* reason = "策略帧曾中断";
         if (!pad.connected || pad.bogus) reason = "手柄断开或输入异常";
         else if (!pad.side_mode) reason = "RT 已松开";
         else if (!held) reason = "右摇杆已松开或换向";
-        else if (timed_out) reason = "动作超时";
+        else if (timed_out) reason = "未确认停车或未到训练站姿";
         else if (!fresh) reason = "关节反馈过期或故障";
-        else if (!upright) reason = "IMU 未通过姿态检查";
+        else if (!attitude_ok || accel_event != LateralAccelEvent::Ok) {
+            std::printf("横移 IMU：ok=%d g=(%.3f,%.3f,%.3f) |gyro|=%.2f rad/s |accel|=%.2f m/s²\n",
+                        imu.ok, imu.projected[0], imu.projected[1], imu.projected[2], gyro, imu.accel_m_s2);
+            if (!attitude_ok) reason = "IMU 无效或姿态超限";
+            else if (accel_event == LateralAccelEvent::Impact) reason = "IMU 检测到大冲击或近失重";
+            else reason = "IMU 加速度持续越界";
+        }
         else if (!head_still) reason = "头颈偏离保持位";
         else if (s->lateral_tx_failed.load()) reason = "CAN 发送失败";
         recover(reason);
@@ -2302,36 +2441,84 @@ bool tick_lateral(State* s, const PadSnap& pad, uint32_t ph) {
 
     const auto publish = [&] {
         frame.stamp = mono_ns();
+        frame.log.stamp_ns = now;
+        frame.log.mode = frame.running ? "run" : run.mode == LateralRun::Recover ? "recover" : "approach";
+        frame.log.sense = sense;
+        frame.log.accel = imu.accel_m_s2;
+        frame.log.command_y = run.command_y;
+        frame.log.authority = frame.running ? run.motion.authority : 0.f;
         Lock lk(s->mu_cmd);
         if (s->phase.load() == PhLateral) s->lateral_frame = frame;
     };
+    const bool braked = still && std::min(fb[12].t_pos_ns, fb[13].t_pos_ns) >= run.brake_after;
+    if (run.mode == LateralRun::Approach) {
+        if (braked) {
+            bool arrived = true;
+            for (int i = 0; i < 8; ++i) {
+                if (!frame.send_pos) frame.pos[i] = fb[i].position;
+                const float target = lateral_leg_target(i, 0.f);
+                frame.pos[i] = ramp(frame.pos[i], target, .55f, .02f);
+                arrived &= std::fabs(frame.pos[i] - target) < .005f &&
+                           std::fabs(fb[i].position - target) < .09f && std::fabs(fb[i].velocity) < .6f;
+            }
+            frame.send_pos = true;
+            if (!arrived || !quiet_accel || gyro >= .5f || gxy >= .18f) run.stable_since = 0;
+            else if (!run.stable_since) run.stable_since = now;
+            else if (now - run.stable_since >= 160000000) {
+                run.mode = LateralRun::Run;
+                run.started = now;
+                run.next_report = now;  // 立即记录首个策略帧，短测也留下诊断。
+                std::array<float, 8> measured{};
+                for (int i = 0; i < 8; ++i) measured[i] = fb[i].position;
+                run.motion.reset(measured);
+                std::printf("横移：训练站姿已到位，开始 50 Hz 腿部动作、1 秒渐入（vy ±%.2f m/s，双轮锁零速）。\n",
+                            kLateralSpeed);
+            }
+        } else {
+            run.stable_since = 0;
+            frame.send_pos = false;
+        }
+        publish();
+        return true;
+    }
+
     if (run.mode == LateralRun::Run) {
-        run.command_y = ramp(run.command_y, frame.direction * kLateralSpeed, .05f, .02f);
+        run.command_y = ramp(run.command_y, frame.direction * kLateralSpeed, kLateralAccel, .02f);
         LateralAction action;
         if (s->lateral.step(sense, run.command_y, action)) {
-            for (int i = 0; i < 8; ++i) {
-                const float target = (kLateralHome[i] + kLateralScale[i] * action[i]) * kLateralSign[i];
-                frame.pos[i] = ramp(frame.pos[i], target, 4.f, .02f);
-            }
+            const auto applied = run.motion.step(action, now - run.started);
+            s->lateral.remember_applied(applied);
+            frame.pos = run.motion.leg;
+            frame.log.requested = action;
+            frame.log.applied = applied;
             frame.running = true;
             frame.send_pos = true;
             publish();
+            if (now >= run.next_report) {
+                std::printf("横移输出：vy=%+.3f m/s，轮1/6 模型请求 %+.2f/%+.2f、已屏蔽为零、实测 %+.2f/%+.2f rad/s，"
+                            "髋4/9 目标 %+.1f/%+.1f°、实测 %+.1f/%+.1f°、反馈 %+.2f/%+.2f N·m。\n",
+                            run.command_y, lateral_wheel_request(0, action[8]), lateral_wheel_request(1, action[9]),
+                            fb[12].velocity, fb[13].velocity,
+                            rad2deg(frame.pos[1]), rad2deg(frame.pos[5]), rad2deg(fb[1].position),
+                            rad2deg(fb[5].position), fb[1].torque, fb[5].torque);
+                run.next_report = now + 1000000000ull;
+            }
             return true;
         }
         recover("推理异常");
     }
 
     // 不在轮子尚未停住或反馈不可靠时改变腿姿。此时 CAN 仍然发零速。
-    if (!fresh || !upright || !still || std::min(fb[12].t_pos_ns, fb[13].t_pos_ns) < run.brake_after) {
+    if (!fresh || !upright || !braked) {
         run.stable_since = 0;
         frame.send_pos = false;
         publish();  // 立刻覆盖旧策略帧，保留最后的硬件位置目标。
         return true;
     }
-    const bool recovering = run.mode == LateralRun::Recover;
     bool arrived = true;
     for (int i = 0; i < 8; ++i) {
-        const float target = recovering ? run.return_pos[i] : lateral_home_motor(i);
+        if (!frame.send_pos) frame.pos[i] = fb[i].position;
+        const float target = run.return_pos[i];
         frame.pos[i] = ramp(frame.pos[i], target, .55f, .02f);
         arrived &= std::fabs(frame.pos[i] - target) < .005f && std::fabs(fb[i].position - target) < .09f &&
                    std::fabs(fb[i].velocity) < .6f;
@@ -2340,20 +2527,14 @@ bool tick_lateral(State* s, const PadSnap& pad, uint32_t ph) {
     publish();
     if (!arrived || gyro > .6f) run.stable_since = 0;
     else if (!run.stable_since) run.stable_since = now;
-    else if (now - run.stable_since >= 160000000) {
-        if (!recovering) {
-            run.mode = LateralRun::Run;
-            run.started = now;
-            std::printf("横移：已到训练站姿，开始 50 Hz 推理。\n");
-        } else if (neutral && std::fabs(pad.spin) <= kLateralCenter && gxy < .18f) {
-            Lock lk(s->mu_cmd);
-            uint32_t expected = PhLateral;
-            if (s->phase.compare_exchange_strong(expected, PhDrive)) {
-                for (int i = 0; i < 8; ++i)
-                    put_deg(s, kLateralId[i], rad2deg(run.return_pos[i]), 1.f, s->args.torque);
-                s->show_epoch.fetch_add(1);
-                std::printf("横移：已回轮行，交还控制权。\n");
-            }
+    else if (now - run.stable_since >= 160000000 && neutral && std::fabs(pad.spin) <= kLateralCenter && gxy < .18f) {
+        Lock lk(s->mu_cmd);
+        uint32_t expected = PhLateral;
+        if (s->phase.compare_exchange_strong(expected, PhDrive)) {
+            for (int i = 0; i < 8; ++i)
+                put_deg(s, kLateralId[i], rad2deg(run.return_pos[i]), 1.f, s->args.torque);
+            s->show_epoch.fetch_add(1);
+            std::printf("横移：已回轮行，交还控制权。\n");
         }
     }
     return true;
@@ -2403,14 +2584,11 @@ int run(const Args& args) {
     s->args.iface = args.iface;
 
     set_policy_logging_enabled(args.diagnostic_logs);
-    if (args.can_log) can_log_open();
-    HealthLog health(kHealthLogDir, started, [s]() -> std::optional<float> {
-        const auto fb = copy_fb(s, kBattVoltId);
-        // 电压查询 2 Hz，超过 2 秒无回包时留空，不把旧电压当成当前值。
-        if (fb.voltage <= 5.f || fb.t_voltage_ns == 0 || age_exceeds(mono_ns(), fb.t_voltage_ns, 2000000000ull))
-            return std::nullopt;
-        return fb.voltage;
-    });
+    struct CanLogScope {
+        ~CanLogScope() { can_log_close(); }
+    } can_log_scope;
+    if (args.can_log) can_log_open(args.can_log_id);
+    HealthLog health(kHealthLogDir, started, [s] { return motion_log_sample(s); });
 
     std::printf("轮行实时线程：看门 70、CAN 60、轮子 %d Hz 优先级 50、身体 %d Hz 优先级 40、IMU 30、手柄 20。\n", wheel_hz,
                 body_hz);
@@ -2564,7 +2742,8 @@ int run(const Args& args) {
         if (!s->imu || args.wheel_hz != 100 || args.swap_wheels) {
             std::fprintf(stderr, "横移禁用：需要 IMU、100 Hz CAN 节拍和原厂左右轮接线。\n");
         } else if (s->lateral.load(args.lateral_model)) {
-            std::printf("横移策略已载入：%s。站稳后按住 RT，再左右拨右摇杆。\n", args.lateral_model.c_str());
+            std::printf("横移策略已载入：%s。50 Hz，8 路腿，1 秒渐入，双轮锁零速。"
+                        "站稳后按住 RT，再左右拨右摇杆。\n", args.lateral_model.c_str());
         } else {
             std::fprintf(stderr, "横移权重加载失败：%s。普通轮行仍可用。\n", args.lateral_model.c_str());
         }
@@ -2654,9 +2833,9 @@ int run(const Args& args) {
         std::printf("还要再等 %.1f 秒，CAN 刚起来先别推指令。\n", left);
         return false;
     };
-    auto start_slew = [&](bool triggered_by_y) -> bool {
+    auto start_slew = [&]() -> bool {
         if (!cmds_ready()) return false;
-        if (triggered_by_y) health.set_active(true);
+        health.set_active(true);
         std::printf("开始进入轮行姿态 %s。\n", args.pose.c_str());
         s->estop.store(1);
         cancel_skills(s);
@@ -2740,7 +2919,7 @@ int run(const Args& args) {
             }
             if (args.no_wait_y && !auto_once) {
                 auto_once = true;
-                if (!start_slew(false)) announced = false;
+                if (!start_slew()) announced = false;
                 continue;
             }
             if (pad.y_held && !y_block) {
@@ -2751,7 +2930,7 @@ int run(const Args& args) {
                     y_down = false;
                     y_block = true;
                     last_edge_y = pad.edge_y;
-                    if (!start_slew(true)) announced = false;
+                    if (!start_slew()) announced = false;
                 }
             } else {
                 y_down = false;
@@ -2789,8 +2968,9 @@ int run(const Args& args) {
                     std::printf("IMU 数据不可用或机身未接近直立静止，Pitch LQR 未启用。\n");
                 } else {
                     s->balance_on.store(1);
-                    std::printf("Y：开启 Pitch LQR，轮速斜坡上限 %.1f rad/s²。\n",
-                                std::min(args.accel, args.balance_accel));
+                    const float cap = std::min(args.accel, args.balance_accel.value_or(args.accel));
+                    std::printf("Y：开启 Pitch LQR，稳定时轮速斜坡 %.1f rad/s²，保护时上限 %.1f rad/s²。\n",
+                                cap, std::min(cap, kPitchGuardAccel));
                 }
             }
             const PitchMode pitch_mode = s->pitch_mode.load();
@@ -2895,7 +3075,6 @@ int run(const Args& args) {
     if (up_show) pthread_join(th_show, nullptr);
     s->laser.set(false);
     s->laser.close_line();
-    can_log_close();
     std::printf("已退出。\n");
     return 0;
 }

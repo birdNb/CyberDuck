@@ -1483,15 +1483,16 @@ class HeadLook:
         except Exception as exc:
             print(f"头部舵机卸力失败：{exc}", flush=True)
             return
-        for name, fallback in (("yaw", 13), ("roll", 14)):
-            sid = int(self.specs.get(name, {}).get("id", fallback))
-            cfg = self.servos.get(name)
-            if cfg is not None:
-                sid = int(cfg.servo_id)
-            try:
-                bus.write_u8(sid, ADDR_TORQUE_ENABLE, 0)
-            except Exception as exc:
-                print(f"头部舵机 {name} ID {sid} 卸力失败：{exc}", flush=True)
+        with self.mouth.io_lock:
+            for name, fallback in (("yaw", 13), ("roll", 14)):
+                sid = int(self.specs.get(name, {}).get("id", fallback))
+                cfg = self.servos.get(name)
+                if cfg is not None:
+                    sid = int(cfg.servo_id)
+                try:
+                    bus.write_u8(sid, ADDR_TORQUE_ENABLE, 0)
+                except Exception as exc:
+                    print(f"头部舵机 {name} ID {sid} 卸力失败：{exc}", flush=True)
         self._look_released = True
 
     def return_to_drive(self) -> None:
@@ -1595,14 +1596,15 @@ class HeadLook:
             "roll": int(self.specs.get("roll", {}).get("id", 14)),
             "mouth": int(self.specs.get("mouth", {}).get("id", 15)),
         }
-        for name, cfg in self.servos.items():
-            ids[name] = int(cfg.servo_id)
-        for name, sid in ids.items():
-            try:
-                bus.write_u8(sid, ADDR_TORQUE_ENABLE, 0)
-                print(f"头部舵机 {name} ID {sid} 已卸力。", flush=True)
-            except Exception as exc:
-                print(f"头部舵机 {name} ID {sid} 卸力失败：{exc}", flush=True)
+        with self.mouth.io_lock:
+            for name, cfg in self.servos.items():
+                ids[name] = int(cfg.servo_id)
+            for name, sid in ids.items():
+                try:
+                    bus.write_u8(sid, ADDR_TORQUE_ENABLE, 0)
+                    print(f"头部舵机 {name} ID {sid} 已卸力。", flush=True)
+                except Exception as exc:
+                    print(f"头部舵机 {name} ID {sid} 卸力失败：{exc}", flush=True)
 
     def _sample(self, lo: float, hi: float) -> float:
         if random.random() < 0.75:
@@ -1719,16 +1721,16 @@ class HeadLook:
             print(f"头部舵机上力矩失败：{exc}", flush=True)
             return
         enabled = False
-        for name, fallback in (("yaw", 13), ("roll", 14)):
-            cfg = self.servos.get(name)
-            if cfg is None:
-                continue
-            try:
-                bus.write_u8(int(cfg.servo_id), ADDR_TORQUE_ENABLE, 1)
-                enabled = True
-            except Exception as exc:
-                print(f"{name} ID {cfg.servo_id if cfg else fallback} 上力矩失败：{exc}", flush=True)
-                with self.mouth.io_lock:
+        with self.mouth.io_lock:
+            for name in ("yaw", "roll"):
+                cfg = self.servos.get(name)
+                if cfg is None:
+                    continue
+                try:
+                    bus.write_u8(int(cfg.servo_id), ADDR_TORQUE_ENABLE, 1)
+                    enabled = True
+                except Exception as exc:
+                    print(f"{name} ID {cfg.servo_id} 上力矩失败：{exc}", flush=True)
                     self.servos.pop(name, None)
         if enabled and all(name in self.servos for name in ("yaw", "roll")):
             self._look_released = False

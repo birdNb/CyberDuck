@@ -13,6 +13,7 @@ struct Frame : Payload {
 struct Trace {
     void (*tx)(int id, const uint8_t* data, int dlc) = nullptr;
     void (*rx)(int id, uint32_t arb, const uint8_t* data, int dlc) = nullptr;
+    void (*tx_error)(int id, const uint8_t* data, int dlc, int error) = nullptr;
 };
 
 // SocketCAN transport for the HighTorque int16 protocol on classical CAN.

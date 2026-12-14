@@ -25,8 +25,28 @@ using namespace std::chrono;
 constexpr std::size_t kKeepFiles = 20;
 constexpr auto kSamplePeriod = milliseconds(20);
 constexpr auto kSensorPeriod = milliseconds(200);
-constexpr char kHeader[] =
-    "timestamp,cpu_busy_pct,cpu_core_peak_pct,gpu_busy_pct,cpu_max_c,gpu_max_c,npu_max_c,voltage_v,battery_pct";
+constexpr std::size_t kLateralColumns = 5 + 6 + LateralSense{}.relative_pos.size() +
+                                        LateralSense{}.joint_vel.size() + 2 * LateralAction{}.size();
+std::string session_header() {
+    std::string header =
+        "timestamp,cpu_busy_pct,cpu_core_peak_pct,gpu_busy_pct,cpu_max_c,gpu_max_c,npu_max_c,voltage_v,battery_pct"
+        ",phase,mono_ns,balance,pitch_mode,pitch_deg,pitch_rate_deg_s,hip_deg,pitch_speed_scale"
+        ",pitch_forward_brake_scale,accel_fusion,hip_frozen,fwd,turn,cmd_l,cmd_r,wheel_cmd_accel_rad_s2"
+        ",fb_l,fb_r,hip_3_target_rad,hip_8_target_rad,hip_3_torque_nm,hip_8_torque_nm,tx_fail"
+        ",wheel_l_sent_rad_s,wheel_l_sent_age_ms,wheel_r_sent_rad_s,wheel_r_sent_age_ms";
+    for (int id = 1; id <= 15; ++id) {
+        const auto prefix = ",joint_" + std::to_string(id);
+        header += prefix + "_pos_rad" + prefix + "_age_ms";
+    }
+    header += ",lateral_policy_ns,lateral_mode,lateral_accel_m_s2,lateral_vy_m_s,lateral_authority"
+              ",lateral_gyro_x,lateral_gyro_y,lateral_gyro_z,lateral_g_x,lateral_g_y,lateral_g_z";
+    for (unsigned i = 0; i < 12; ++i) header += ",lateral_q_rel_" + std::to_string(kLateralId[i]);
+    for (const int id : kLateralId) header += ",lateral_qd_" + std::to_string(id);
+    for (const char* name : {",lateral_requested_", ",lateral_applied_"})
+        for (unsigned i = 0; i < LateralAction{}.size(); ++i)
+            header += name + std::to_string(kLateralId[i < 8 ? i : i + 4]);
+    return header;
+}
 
 std::string session_filename(system_clock::time_point started) {
     const auto seconds = floor<std::chrono::seconds>(started);
@@ -78,7 +98,7 @@ FILE* open_session_file(const fs::path& path) {
     // 独占创建，避免同时间戳启动时覆盖已有文件。
     FILE* file = std::fopen(path.c_str(), "wx");
     if (!file) return nullptr;
-    if (std::fprintf(file, "%s\n", kHeader) >= 0 && std::fflush(file) == 0) return file;
+    if (std::fprintf(file, "%s\n", session_header().c_str()) >= 0 && std::fflush(file) == 0) return file;
     std::fclose(file);
     fs::remove(path, ec);
     return nullptr;
@@ -165,10 +185,68 @@ std::optional<double> gpu_busy() {
 }
 
 std::string value(std::optional<double> number, int precision = 1) {
-    if (!number) return {};
+    if (!number || !std::isfinite(*number)) return {};
     char text[32];
     std::snprintf(text, sizeof(text), "%.*f", precision, *number);
     return text;
+}
+
+void append_timed(std::string& row, TimedValue sample, uint64_t now_ns) {
+    const bool seen = sample.stamp_ns && sample.stamp_ns <= now_ns && std::isfinite(sample.value);
+    const uint64_t age_ms = seen ? (now_ns - sample.stamp_ns) / 1000000ull : 0;
+    row += ',';
+    if (seen && now_ns - sample.stamp_ns <= 300000000ull) row += value(sample.value, 5);
+    row += ',';
+    if (seen) row += std::to_string(age_ms);
+}
+
+void append_motion(std::string& row, const MotionLogSample& m) {
+    row += ',';
+    row += m.phase;
+    const auto integer = [&](auto n) { row += ',' + std::to_string(n); };
+    const auto number = [&](std::optional<float> n) { row += ',' + value(n, 5); };
+    integer(m.now_ns);
+    integer(m.balance);
+    integer(m.pitch_mode);
+    number(m.pitch_deg);
+    number(m.pitch_rate_deg_s);
+    number(m.hip_deg);
+    number(m.speed_scale);
+    number(m.forward_brake_scale);
+    integer(m.accel_fusion);
+    integer(m.hip_frozen);
+    number(m.fwd);
+    number(m.turn);
+    number(m.cmd_l);
+    number(m.cmd_r);
+    number(m.cmd_accel);
+    for (const auto& pair : {m.wheel_fb, m.hip_target, m.hip_torque})
+        for (auto v : pair) number(v);
+    integer(m.tx_fail);
+    for (auto sample : m.wheel_sent) append_timed(row, sample, m.now_ns);
+    for (auto sample : m.joint_pos) append_timed(row, sample, m.now_ns);
+    const auto& lat = m.lateral;
+    if (!lat.stamp_ns) {
+        row.append(kLateralColumns, ',');
+        return;
+    }
+    integer(lat.stamp_ns);
+    row += ',';
+    row += lat.mode;
+    number(lat.accel);
+    number(lat.command_y);
+    number(lat.authority);
+    for (const auto& v : {lat.sense.gyro, lat.sense.gravity})
+        for (float x : v) number(x);
+    for (float x : lat.sense.relative_pos) number(x);
+    for (float x : lat.sense.joint_vel) number(x);
+    for (const auto* action : {&lat.requested, &lat.applied}) {
+        if (*action) {
+            for (float x : **action) number(x);
+        } else {
+            row.append(LateralAction{}.size(), ',');
+        }
+    }
 }
 
 std::string timestamp() {
@@ -186,10 +264,10 @@ std::string timestamp() {
 
 }  // namespace
 
-HealthLog::HealthLog(const std::string& directory, system_clock::time_point started, VoltageReader voltage) {
+HealthLog::HealthLog(const std::string& directory, system_clock::time_point started, MotionReader motion) {
     try {
         const auto path = (fs::path(directory) / session_filename(started)).string();
-        thread_ = std::thread([this, path, voltage = std::move(voltage)] { run(path, voltage); });
+        thread_ = std::thread([this, path, motion = std::move(motion)] { run(path, motion); });
     } catch (const std::system_error& error) {
         std::fprintf(stderr, "健康日志线程未启动：%s\n", error.what());
     }
@@ -213,7 +291,7 @@ void HealthLog::set_active(bool active) {
     wake_.notify_one();
 }
 
-void HealthLog::run(const std::string& path, const VoltageReader& voltage) {
+void HealthLog::run(const std::string& path, const MotionReader& motion) {
     using File = std::unique_ptr<FILE, decltype(&std::fclose)>;
     File file(nullptr, &std::fclose);
     TemperaturePaths temps;
@@ -263,11 +341,13 @@ void HealthLog::run(const std::string& path, const VoltageReader& voltage) {
                               value(peak_temp(temps[1])) + ',' + value(peak_temp(temps[2]));
                     next_sensor = now + kSensorPeriod;
                 }
-                const auto volts = voltage();
+                const auto sample = motion();
+                const auto volts = sample.voltage;
                 std::optional<double> battery;
                 if (volts) battery = battery_percent(*volts);
-                const auto row = stamp + ',' + value(overall) + ',' + value(peak) + ',' + sensors + ',' +
-                                 value(volts, 2) + ',' + value(battery);
+                auto row = stamp + ',' + value(overall) + ',' + value(peak) + ',' + sensors + ',' +
+                           value(volts, 2) + ',' + value(battery);
+                append_motion(row, sample);
                 bool ok = std::fprintf(file.get(), "%s\n", row.c_str()) >= 0;
                 if (now >= next_flush) {
                     ok = std::fflush(file.get()) == 0 && ok;
@@ -311,20 +391,46 @@ int health_log_self_test() {
     const auto active = dir / session_filename(base + seconds(20));
     for (int i = 0; i < 20; ++i) std::ofstream(dir / session_filename(base + seconds(i)));
     std::ofstream(dir / "health.csv");
+    const auto header = session_header();
+    const auto columns_minus_one = std::count(header.begin(), header.end(), ',');
+    const std::string expected_tail = ",0.12500,10,,400,," + std::string(kLateralColumns, ',');
+    MotionLogSample running;
+    running.lateral.stamp_ns = 1200000000;
+    running.lateral.mode = "run";
+    running.lateral.authority = .25f;
+    running.lateral.requested = LateralAction{};
+    running.lateral.requested->back() = -2.f;
+    std::string row(8, ',');  // 运动字段前的 9 个健康列。
+    append_motion(row, running);
+    const std::string run_tail = "-2.00000" + std::string(LateralAction{}.size(), ',');
+    ok &= std::count(row.begin(), row.end(), ',') == columns_minus_one &&
+          row.find(",1200000000,run,0.00000,0.00000,0.25000,") != std::string::npos &&
+          row.size() >= run_tail.size() && row.compare(row.size() - run_tail.size(), run_tail.size(), run_tail) == 0;
     auto count_records = [&] {
         std::ifstream in(active);
         std::string line;
-        if (!std::getline(in, line) || line != kHeader) return -1;
+        if (!std::getline(in, line) || line != header) return -1;
         int n = 0;
         while (std::getline(in, line)) {
-            if (std::count(line.begin(), line.end(), ',') != 8 || line.find(",21.60,") == std::string::npos) return -1;
+            if (std::count(line.begin(), line.end(), ',') != columns_minus_one ||
+                line.find(",21.60,") == std::string::npos ||
+                line.size() < expected_tail.size() ||
+                line.compare(line.size() - expected_tail.size(), expected_tail.size(), expected_tail) != 0) return -1;
             ++n;
         }
         return n;
     };
     int rows_at_pause;
     {
-        HealthLog recorder(dir.string(), base + seconds(20), [] { return 21.6f; });
+        HealthLog recorder(dir.string(), base + seconds(20), [] {
+            MotionLogSample sample;
+            sample.now_ns = 1000000000;
+            sample.phase = "drive";
+            sample.voltage = 21.6f;
+            sample.joint_pos[12] = {0.125f, 990000000};  // 串口实测。
+            sample.joint_pos[13] = {0.5f, 600000000};    // 已过期：保留年龄，角度留空。
+            return sample;                             // 没收到嘴部数据：角度、年龄均留空。
+        });
         std::this_thread::sleep_for(milliseconds(50));
         ok &= !fs::exists(active);
         recorder.set_active(true);

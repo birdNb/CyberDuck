@@ -144,6 +144,7 @@ bool Bus::send(int id, const Payload& p) {
     frame.can_id = arb | CAN_EFF_FLAG;
     frame.can_dlc = static_cast<uint8_t>(p.dlc);
     std::memcpy(frame.data, p.data, static_cast<size_t>(p.dlc));
+    int error = EIO;
     for (int attempt = 0; attempt < 3; ++attempt) {
         const ssize_t n = ::write(fd_, &frame, sizeof(frame));
         if (n == sizeof(frame)) {
@@ -154,9 +155,12 @@ bool Bus::send(int id, const Payload& p) {
             if (trace_.tx) trace_.tx(id, p.data, p.dlc);
             return true;
         }
-        if (n >= 0 || (errno != EAGAIN && errno != ENOBUFS && errno != EINTR)) break;
+        error = n < 0 ? errno : EIO;
+        if (error != EAGAIN && error != ENOBUFS && error != EINTR) break;
         if (attempt < 2) ::usleep(100);
     }
+    if (trace_.tx_error) trace_.tx_error(id, p.data, p.dlc, error);
+    errno = error;
     return false;
 }
 

@@ -10,11 +10,18 @@ namespace {
 
 constexpr float kG = 9.80665f;
 constexpr float kAccelTolerance = 0.60f;  // m/s²；模长判据不能独自识别水平加速。
-constexpr uint64_t kAccelHoldNs = 250000000ull;  // 覆盖 10 Hz 轮速发令与追速滞后。
+constexpr uint64_t kAccelHoldNs = 250000000ull;  // 覆盖轮速发令与追速滞后。
 constexpr float kWheelAccelGate = 0.6f;  // rad/s²，左右同向分量。
+constexpr float kFullResponsePitchDeg = 3.f;
 constexpr float kSoftPitchDeg = 8.f;
 constexpr float kStopPitchDeg = 22.f;
 constexpr float kPredictS = 0.12f;
+
+float predicted_pitch(const PitchEstimate& tilt) { return tilt.pitch + kPredictS * tilt.rate; }
+
+float pitch_risk(const PitchEstimate& tilt) {
+    return std::max(std::fabs(tilt.pitch), std::fabs(predicted_pitch(tilt)));
+}
 
 bool finite3(const float v[3]) {
     return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
@@ -80,7 +87,7 @@ PitchLqr PitchLqr::design(double dt) {
     // 名义小角度模型：pitch'' = -4 pitch' - 30 u；u 为两髋镜像位置补偿（rad）。
     // 摄动、摩擦与位置内环都未辨识；参数不是实机测量值。按实际身体周期做 ZOH 离散化。
     constexpr double damping = 4., authority = 30.;
-    constexpr double q_angle = 20., q_rate = 0.7, r = 8.;
+    constexpr double q_angle = 24., q_rate = 1.2, r = 8.;
     const double a = std::exp(-damping * dt), h = -std::expm1(-damping * dt) / damping;
     const double b0 = -authority * (dt - h) / damping, b1 = -authority * h;
     double p00 = q_angle, p01 = 0, p11 = q_rate;
@@ -119,7 +126,7 @@ float PitchDriveGuard::update(bool enabled, const PitchEstimate& tilt) {
         mode = PitchMode::ImuLost;
         return 0.f;
     }
-    const float risk = std::max(std::fabs(tilt.pitch), std::fabs(tilt.pitch + kPredictS * tilt.rate));
+    const float risk = pitch_risk(tilt);
     if (!tilt.upright || risk >= deg2rad(kStopPitchDeg)) {
         mode = PitchMode::TiltStop;
         return 0.f;
@@ -132,7 +139,38 @@ float pitch_hip_step(float current, float target, float max_angle, float dt, boo
     target = std::clamp(target, -max_angle, max_angle);
     // 不继续加深已有的同向补偿，但必须可以回零或向相反方向纠偏。
     if (torque_limited && current * target > 0.f && std::fabs(target) > std::fabs(current)) return current;
-    return ramp(current, target, deg2rad(50.f), dt);
+    return ramp(current, target, deg2rad(65.f), dt);
+}
+
+float pitch_wheel_response_scale(const PitchEstimate& tilt) {
+    if (!tilt.valid || !tilt.upright) return 0.f;
+    return std::clamp((kSoftPitchDeg - rad2deg(pitch_risk(tilt))) /
+                          (kSoftPitchDeg - kFullResponsePitchDeg),
+                      0.f, 1.f);
+}
+
+PitchWheelProfile pitch_wheel_profile(float drive_accel, float balance_cap, float drive_smooth, float response_scale) {
+    const float cap = std::min(drive_accel, balance_cap);
+    const float guarded_cap = std::min(cap, kPitchGuardAccel);
+    const bool cautious = response_scale < 1.f;
+    const bool capped = cap < drive_accel;
+    const float guard_smooth = std::min(drive_smooth, kPitchSpeedSmoothS);
+    const float smooth = capped ? guard_smooth
+                                : cautious ? guard_smooth + (drive_smooth - guard_smooth) * response_scale
+                                           : drive_smooth;
+    return {cautious ? guarded_cap + (cap - guarded_cap) * response_scale : cap,
+            smooth, cautious || capped};
+}
+
+float pitch_forward_brake_scale(const PitchEstimate& tilt) {
+    // 前进制动时重心继续前移。只降低已有正轮速的减速率，不主动驱轮或改变保护停车。
+    if (!tilt.valid || !tilt.upright) return 1.f;
+    const float forward_risk = rad2deg(std::max(tilt.pitch, predicted_pitch(tilt)));
+    return 1.f - 0.5f * std::clamp((forward_risk - kFullResponsePitchDeg) / 4.f, 0.f, 1.f);
+}
+
+float pitch_wheel_accel_limit(float limit, float speed, float target, float forward_brake_scale) {
+    return speed > 0.f && target < speed ? limit * forward_brake_scale : limit;
 }
 
 bool pitch_can_arm(const PitchEstimate& tilt) {

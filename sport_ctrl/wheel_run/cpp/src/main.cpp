@@ -36,16 +36,17 @@ void usage() {
         << "  --hip-tqe 2         自平衡时髋 pitch 力矩上限\n"
         << "  --wheel-tqe 3       轮子追速力矩上限\n"
         << "  --height-rate 0.15  升降全行程速率 1/s\n"
-        << "  --wheel-hz 100      轮子和 CAN 节拍，轮速 CAN 指令仍限 10 Hz\n"
+        << "  --wheel-hz 100      轮子和 CAN 节拍；轮速指令常规 10 Hz、自平衡 20 Hz\n"
         << "  --body-hz 100       腿、侧倾、平衡节拍\n"
         << "  --no-balance        不打开 IMU\n"
-        << "  --balance-accel 8   Pitch LQR 开启时的轮速斜坡上限 rad/s^2\n"
+        << "  --balance-accel N   Pitch LQR 轮速斜坡上限 rad/s^2，默认沿用 --accel，姿态风险时自动收紧\n"
         << "  --balance-max 12    每侧髋 Pitch 补偿角度上限\n"
         << "  --balance-flip      平衡方向反了时翻转\n"
         << "  --swap-wheels       交换左右轮角色\n"
         << "  --no-wait-y         扫描后立刻进入姿态\n"
         << "  --diagnostic-logs   开启驾驶、策略和逐帧 CAN 日志（默认关）\n"
         << "  --can-log           单独开启逐帧 CAN 日志\n"
+        << "  --can-log-id 9      单独滚动记录指定电机的 CAN 报文（ID 1–12）\n"
         << "  --no-can-log        关闭报文记录\n"
         << "  --self-test         检查 CAN 报文、摇杆、姿态、Pitch LQR 和健康日志，不打开电机\n";
 }
@@ -277,7 +278,9 @@ int main(int argc, char** argv) {
         } else if (a == "--height-rate" && i + 1 < argc) {
             if (!take_float(i, argc, argv, args.height_rate)) return 2;
         } else if (a == "--balance-accel" && i + 1 < argc) {
-            if (!take_float(i, argc, argv, args.balance_accel)) return 2;
+            float cap = 0.f;
+            if (!take_float(i, argc, argv, cap)) return 2;
+            args.balance_accel = cap;
         } else if (a == "--balance-max" && i + 1 < argc) {
             if (!take_float(i, argc, argv, args.balance_max)) return 2;
         } else if (a == "--wheel-hz" && i + 1 < argc) {
@@ -296,6 +299,15 @@ int main(int argc, char** argv) {
             args.diagnostic_logs = true;
         } else if (a == "--can-log") {
             can_log_override = true;
+        } else if (a == "--can-log-id" && i + 1 < argc) {
+            const char* text = argv[++i];
+            char* end = nullptr;
+            const long id = std::strtol(text, &end, 10);
+            if (end == text || *end != '\0' || id < 1 || id > 12) {
+                std::cerr << "--can-log-id 需要 1–12 的电机 ID\n";
+                return 2;
+            }
+            args.can_log_id = static_cast<int>(id);
         } else if (a == "--no-can-log") {
             can_log_override = false;
         } else {
@@ -307,11 +319,12 @@ int main(int argc, char** argv) {
     if (args.vmax <= 0.f || args.vmax > 50.f || args.turn < 0.f || args.spin < 0.f || args.accel <= 0.f ||
         args.smooth < 0.f || args.height_rate < 0.f || args.wheel_hz < 50 || args.wheel_hz > 500 ||
         args.body_hz < 20 || args.body_hz > 500 || args.torque <= 0.f || args.hip_torque <= 0.f ||
-        args.wheel_torque <= 0.f || args.balance_accel <= 0.f || args.balance_max <= 0.f || args.balance_max > 40.f) {
+        args.wheel_torque <= 0.f || (args.balance_accel && *args.balance_accel <= 0.f) ||
+        args.balance_max <= 0.f || args.balance_max > 40.f) {
         std::cerr << "速度、力矩、平衡限幅或节拍超出允许范围\n";
         return 2;
     }
-    args.can_log = can_log_override.value_or(args.diagnostic_logs);
+    args.can_log = can_log_override.value_or(args.diagnostic_logs || args.can_log_id != 0);
     if (test) return wheel::self_test(args.config, args.lateral_model);
     return wheel::run(args);
 }

@@ -1,0 +1,70 @@
+# 数字孪生 URDF 弧度 → 实机电机指令角方向校准。
+# motor_deg = sign * degrees(urdf_rad)
+#
+# 以 roll.cpp / check_joint_signs 为底，再按 play_twin 实机回放校正：
+#   - 右髋 roll(4)、右髋 yaw(5) 相对仿真再翻
+#   - 头俯仰(11) 相对仿真再翻
+#   - 右膝(2)、右髋 pitch(3) 与仿真同号（实机验证后改回）
+# 1 / 6 为轮子，播放器忽略输出，符号仅作记录。
+
+signs:
+  1:
+    name: r_ankle_joint
+    sign: 1
+    note: 轮，播放忽略
+  2:
+    name: r_calf_joint
+    sign: 1
+    note: 右膝
+  3:
+    name: r_hip_pitch_joint
+    sign: -1
+    note: 右髋 pitch
+  4:
+    name: r_hip_roll_joint
+    sign: 1
+    note: 右髋 roll（实机相对 roll.cpp 再翻）
+  5:
+    name: r_hip_yaw_joint
+    sign: -1
+    note: 右髋 yaw（实机相对 roll.cpp 再翻）
+  6:
+    name: l_ankle_joint
+    sign: 1
+    note: 轮，播放忽略
+  7:
+    name: l_calf_joint
+    sign: -1
+    note: 左膝
+  8:
+    name: l_hip_pitch_joint
+    sign: 1
+    note: 左髋 pitch
+  9:
+    name: l_hip_roll_joint
+    sign: 1
+    note: 左髋 roll
+  10:
+    name: l_hip_yaw_joint
+    sign: -1
+    note: 左髋 yaw
+  11:
+    name: head_pitch_joint
+    sign: -1
+    note: 头俯仰（实机相对仿真反了）
+  12:
+    name: neck_pitch_joint
+    sign: 1
+    note: 脖子俯仰
+  13:
+    name: head_yaw_joint
+    sign: 1
+    note: 头 yaw 舵机
+  14:
+    name: head_roll_joint
+    sign: 1
+    note: 头 roll 舵机
+  15:
+    name: mouth_joint
+    sign: 1
+    note: 嘴舵机

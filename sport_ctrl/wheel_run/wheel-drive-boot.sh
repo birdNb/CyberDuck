@@ -45,4 +45,4 @@ fi
 echo "等待 2 秒再启动驾驶程序…"
 sleep 2
 exec "${BIN}" --config "${ROOT}/sport_ctrl/pose_contrl/pose_config.yaml" --wheel-hz 100 --body-hz 100 \
-  --lateral-model "${LATERAL_MODEL}"
+  --lateral-model "${LATERAL_MODEL}" --can-log-id 9
