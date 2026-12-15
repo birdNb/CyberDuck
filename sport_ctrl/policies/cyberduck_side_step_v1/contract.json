@@ -1,0 +1,169 @@
+{
+  "package": "cyberduck_side_step_v1",
+  "created": "2026-12-15",
+  "description": "CyberDuck V2 lateral side-step policy deployment contract",
+  "source": {
+    "task": "CyberDuckSideStepFlat",
+    "run": "2026-12-14_08-18-29_mujoco",
+    "checkpoint": "model_28500.pt",
+    "sim_backend": "mujoco",
+    "obs_contract": "59 policy / 62 critic (no privileged information in policy obs)",
+    "action_contract": "10 (side-step leg-only variant of the official 14-D CyberDuck contract)"
+  },
+  "onnx": {
+    "file": "policy.onnx",
+    "external_data": "policy.onnx.data",
+    "input": {"name": "obs", "shape": [1, 59], "dtype": "float32"},
+    "output": {"name": "actions", "shape": [1, 10], "dtype": "float32"},
+    "normalization": "baked into graph: (obs - obs_mean) / (obs_std + 0.01)"
+  },
+  "control": {
+    "policy_hz": 50.0,
+    "dt_s": 0.02,
+    "sim_dt_s": 0.002,
+    "inner_servo_hz_min": 200.0,
+    "position_command_delay_ms_in_training": [16, 30]
+  },
+  "joint_order_entity_14": [
+    "l_hip_yaw_joint",
+    "l_hip_roll_joint",
+    "l_hip_pitch_joint",
+    "l_calf_joint",
+    "l_ankle_joint",
+    "neck_pitch_joint",
+    "head_pitch_joint",
+    "head_yaw_joint",
+    "head_roll_joint",
+    "r_hip_yaw_joint",
+    "r_hip_roll_joint",
+    "r_hip_pitch_joint",
+    "r_calf_joint",
+    "r_ankle_joint"
+  ],
+  "joint_order_position_obs12": [
+    "l_hip_yaw_joint",
+    "l_hip_roll_joint",
+    "l_hip_pitch_joint",
+    "l_calf_joint",
+    "neck_pitch_joint",
+    "head_pitch_joint",
+    "head_yaw_joint",
+    "head_roll_joint",
+    "r_hip_yaw_joint",
+    "r_hip_roll_joint",
+    "r_hip_pitch_joint",
+    "r_calf_joint"
+  ],
+  "joint_order_joint_vel_obs14": [
+    "l_hip_yaw_joint",
+    "l_hip_roll_joint",
+    "l_hip_pitch_joint",
+    "l_calf_joint",
+    "l_ankle_joint",
+    "neck_pitch_joint",
+    "head_pitch_joint",
+    "head_yaw_joint",
+    "head_roll_joint",
+    "r_hip_yaw_joint",
+    "r_hip_roll_joint",
+    "r_hip_pitch_joint",
+    "r_calf_joint",
+    "r_ankle_joint"
+  ],
+  "default_joint_position_rad": {
+    "l_hip_yaw_joint": 0.0,
+    "l_hip_roll_joint": 0.0,
+    "l_hip_pitch_joint": 1.134464,
+    "l_calf_joint": -1.151917,
+    "l_ankle_joint": 0.0,
+    "neck_pitch_joint": -1.521229,
+    "head_pitch_joint": 1.451416,
+    "head_yaw_joint": 0.0,
+    "head_roll_joint": 0.0,
+    "r_hip_yaw_joint": 0.0,
+    "r_hip_roll_joint": 0.0,
+    "r_hip_pitch_joint": 1.134464,
+    "r_calf_joint": -1.151917,
+    "r_ankle_joint": 0.0
+  },
+  "default_joint_velocity_rad_s": 0.0,
+  "joint_position_ranges_rad": {
+    "l_hip_yaw_joint": [-0.436, 0.436],
+    "l_hip_roll_joint": [-0.384, 0.384],
+    "l_hip_pitch_joint": [-1.571, 1.571],
+    "l_calf_joint": [-1.571, 1.571],
+    "neck_pitch_joint": [-1.571, 1.877],
+    "head_pitch_joint": [-1.571, 1.571],
+    "head_yaw_joint": [-2.967, 2.967],
+    "head_roll_joint": [-0.208, 0.208],
+    "r_hip_yaw_joint": [-0.436, 0.436],
+    "r_hip_roll_joint": [-0.384, 0.384],
+    "r_hip_pitch_joint": [-1.571, 1.571],
+    "r_calf_joint": [-1.571, 1.571]
+  },
+  "observation_layout_59": [
+    {"name": "base_ang_vel", "slice": [0, 3], "content": "gyro body angular velocity rad/s [wx, wy, wz]"},
+    {"name": "projected_gravity", "slice": [3, 6], "content": "world gravity [0,0,-1] expressed in base_link frame (R^T * [0,0,-1])"},
+    {"name": "joint_pos", "slice": [6, 18], "order": "joint_order_position_obs12", "content": "encoder_reading - default_joint_position (rad); keep encoder zero bias"},
+    {"name": "joint_vel", "slice": [18, 32], "order": "joint_order_joint_vel_obs14", "content": "joint velocities rad/s - 0"},
+    {"name": "last_action", "slice": [32, 46], "order": "padded 14-D", "content": "previous raw 10-D action padded as [l4(0:4), head zeros(4), r4(4:8), ankles(8:10)]; zeros at reset"},
+    {"name": "command_twist", "slice": [46, 49], "content": "[0.0, vy_cmd, 0.0] m/s, vy_cmd in [-0.08, 0.08]"},
+    {"name": "command_head_pose", "slice": [49, 53], "content": "[0,0,0,0] (unused; head held at HOME default)"},
+    {"name": "command_body_pose", "slice": [53, 59], "content": "gait clock: [0,0,0,0, sin(phase), cos(phase)], phase += 2*pi*1.0*dt"}
+  ],
+  "action_layout_10": [
+    {"index": 0, "joint": "l_hip_yaw_joint", "type": "joint_position", "target": "default + 0.5 * a"},
+    {"index": 1, "joint": "l_hip_roll_joint", "type": "joint_position", "target": "default + 0.5 * a"},
+    {"index": 2, "joint": "l_hip_pitch_joint", "type": "joint_position", "target": "default + 0.5 * a"},
+    {"index": 3, "joint": "l_calf_joint", "type": "joint_position", "target": "default + 0.5 * a"},
+    {"index": 4, "joint": "r_hip_yaw_joint", "type": "joint_position", "target": "default + 0.5 * a"},
+    {"index": 5, "joint": "r_hip_roll_joint", "type": "joint_position", "target": "default + 0.5 * a"},
+    {"index": 6, "joint": "r_hip_pitch_joint", "type": "joint_position", "target": "default + 0.5 * a"},
+    {"index": 7, "joint": "r_calf_joint", "type": "joint_position", "target": "default + 0.5 * a"},
+    {"index": 8, "joint": "l_ankle_joint", "type": "wheel_velocity", "target": "20.0 * a (rad/s)"},
+    {"index": 9, "joint": "r_ankle_joint", "type": "wheel_velocity", "target": "20.0 * a (rad/s)"}
+  ],
+  "action_decoding": {
+    "joint_position_scale": 0.5,
+    "wheel_velocity_scale": 20.0,
+    "use_default_offset": true,
+    "clamp_position_to_joint_range": true,
+    "wheel_velocity_ctrlrange_rad_s": [-31.4, 31.4],
+    "recommended_wheel_velocity_limit_rad_s": 20.0,
+    "head_hold_targets_rad": {
+      "neck_pitch_joint": -1.521229,
+      "head_pitch_joint": 1.451416,
+      "head_yaw_joint": 0.0,
+      "head_roll_joint": 0.0
+    },
+    "mouth_target_rad": 0.0
+  },
+  "clock": {
+    "frequency_hz": 1.0,
+    "formula": "phase += 2*pi*frequency_hz*dt; wrap to [0, 2*pi); body_pose=[0,0,0,0,sin(phase),cos(phase)]",
+    "initial_phase": "arbitrary in training [0, 2*pi); deployment may start at 0.0"
+  },
+  "safety": {
+    "stop_on_tilt_deg": 30.0,
+    "max_abs_wheel_velocity_rad_s": 20.0,
+    "rate_limit_joint_step_rad": null,
+    "notes": [
+      "Policy output is unbounded Gaussian mean; clamp targets before sending to servos.",
+      "First bring-up: apply output rate limiting and emergency tilt cut-off.",
+      "Hold neck/head at HOME default because the 10-D policy was trained with head held there."
+    ]
+  },
+  "calibration_required_before_real_robot": [
+    "Measure actual ground displacement for ankle 10 rad to back-calibrate wheel_vel scale and 47:36 belt ratio (0.0392 m/rad nominal).",
+    "Measure position servo step response to estimate real kp/kv and Coulomb friction against DR ranges.",
+    "Measure end-to-end policy-tick to servo response latency and match 16-30 ms training delay."
+  ],
+  "evaluation_reference": {
+    "eval_protocol": "16 env x 500 deterministic steps, command sweep +/-0.02, +/-0.04, +/-0.08 m/s",
+    "measured_body_frame_speed_m_s": {
+      "+0.02": 0.085, "+0.04": 0.084, "+0.08": 0.118,
+      "-0.02": -0.141, "-0.04": -0.143, "-0.08": -0.165
+    },
+    "notes": "Direction is correct for all commands; speed magnitude does not track command linearly and positive direction is slower than negative. Upright ~100%, mean tilt 3.4-4.3 deg, yaw spin 0.01-0.02 rad/s, occasional fall (1/16 episodes over 500 steps)."
+  }
+}

@@ -14,7 +14,8 @@ CSV 按 twin_sign.yaml 的符号转成电机角。
   python3 play.py completion --install   # 安装 Tab 补全
   eval "$(python3 play.py completion)"   # 当前终端生效 → play-twin play <Tab>
 
-空格播放/暂停，播完回 drive 待机；q 卸力退出。不要与 wheel_drive 同时开。
+空格播放/暂停，播完回 drive 待机；q 先到 unload 再卸力（不直接倒地）。
+不要与 wheel_drive 同时开。
 """
 
 from __future__ import annotations
@@ -45,12 +46,14 @@ sys.path.insert(0, str(REPO / "servo"))
 
 from pose import (  # noqa: E402
     DEG,
+    _position_fresh,
     command_position,
     load_config,
     open_bus,
     pose_spec,
     read_degrees,
     smootherstep,
+    unload_target,
 )
 
 # 轮子执行器：CSV 可含这些列，播放时一律忽略。
@@ -65,6 +68,9 @@ IDLE_POSE = "drive"
 PLAY_HZ = 100.0
 # 播放时位置环速度上限要够跟轨迹；过渡段仍靠时长控制平滑。
 PLAY_VEL = 8.0
+# 关键帧到位容差与单帧最长等待（超时仍前进并告警，避免卡死）。
+KEYFRAME_TOL_DEG = 0.5
+KEYFRAME_TIMEOUT_S = 5.0
 
 
 def load_twin_signs(path: Path = SIGN_YAML) -> dict[int, float]:
@@ -284,22 +290,74 @@ def blend_deg(
     seconds: float,
     torque: float,
     vel_limit: float,
-    keys: Keys,
+    keys: Keys | None,
     servos: "ServoTwin | None",
+    *,
+    cancelable: bool = True,
 ) -> tuple[bool, dict[int, float]]:
     """从 origin 平滑过渡到 goal（度）。返回 (未取消, 最终姿态)。"""
     t0 = time.monotonic()
     hold = dict(origin_deg)
     while True:
-        key = keys.poll()
-        if key in ("q", "Q"):
+        if cancelable and keys is not None and keys.poll() in ("q", "Q"):
             return False, hold
+        elif keys is not None:
+            keys.poll()  # 丢掉按键，卸力过渡中不中断
         u = min(1.0, (time.monotonic() - t0) / max(seconds, 1e-3))
         hold = lerp_pose(origin_deg, goal_deg, ids, u)
         issue(bus, can_ids, hold, torque, vel_limit, servos)
         if u >= 1.0:
             return True, {mid: goal_deg[mid] for mid in ids}
         time.sleep(1.0 / PLAY_HZ)
+
+
+def safe_release(
+    bus,
+    cfg: dict,
+    can_ids: list[int],
+    hold_deg: dict[int, float],
+    torque: float,
+    servos: "ServoTwin | None",
+    keys: Keys | None = None,
+) -> None:
+    """先平滑进 unload 卸力姿态，再失能，避免直接倒地。"""
+    approach_s = max(0.5, float(cfg.get("transition_s", 3.0)))
+    target = unload_target(cfg, can_ids)
+    if target is not None:
+        origin = {mid: hold_deg.get(mid, target[mid]) for mid in can_ids}
+        for mid in can_ids:
+            origin.setdefault(mid, target[mid])
+        print(f"{approach_s:.0f} 秒进入 unload（卸力姿态），到位后再卸力。", flush=True)
+        _, hold_deg = blend_deg(
+            bus,
+            can_ids,
+            origin,
+            target,
+            can_ids,
+            approach_s,
+            torque,
+            PLAY_VEL,
+            keys,
+            servos,
+            cancelable=False,
+        )
+        # 到位后再保持一小会儿，确认位置环跟上。
+        t_hold = time.monotonic() + 0.4
+        while time.monotonic() < t_hold:
+            issue(bus, can_ids, hold_deg, torque, PLAY_VEL, servos)
+            time.sleep(1.0 / PLAY_HZ)
+    else:
+        print("pose_config 没有完整 unload，本次直接卸力。", flush=True)
+    if servos is not None:
+        servos.release()
+    print("release：失能关节。", flush=True)
+    still = bus.disable_all(can_ids, rounds=8)
+    if still:
+        still = bus.disable_all(still, rounds=8)
+    if still:
+        print(f"警告：仍未卸力: {still}", flush=True)
+    else:
+        print("已卸力。", flush=True)
 
 
 def ensure_servo_port(port: str) -> None:
@@ -443,6 +501,107 @@ def open_servos(ids: list[int], cfg: dict) -> ServoTwin | None:
     return twin if twin.ok else None
 
 
+def _poll_one_deg(bus, mid: int) -> float | None:
+    """读一台反馈角（度）；失败返回 None。"""
+    motor = bus.motors[mid]
+    try:
+        bus.can.flush_rx(8)
+        motor.state.t_pos = 0.0
+        bus.read_status(mid)
+        bus.collect(timeout=0.02)
+        if not _position_fresh(motor, max_age_s=0.3):
+            bus.read_voltage(mid)
+            bus.collect(timeout=0.02)
+        if _position_fresh(motor, max_age_s=0.3):
+            return motor.state.position / DEG
+    except OSError:
+        return None
+    return None
+
+
+def wait_keyframe(
+    bus,
+    can_ids: list[int],
+    target: dict[int, float],
+    torque: float,
+    keys: Keys,
+    servos: "ServoTwin | None",
+    *,
+    tol_deg: float = KEYFRAME_TOL_DEG,
+    timeout_s: float = KEYFRAME_TIMEOUT_S,
+    label: str = "",
+) -> str:
+    """持续发目标直到 CAN 关节都进容差。
+
+    返回: reached | quit | pause | timeout
+    舵机只跟发，不参与到位判定（无可靠快反馈）。
+    """
+    t0 = time.monotonic()
+    last_print = 0.0
+    fresh: dict[int, tuple[float, float]] = {}
+    cursor = 0
+    period = 1.0 / PLAY_HZ
+    while True:
+        key = keys.poll()
+        if key in ("q", "Q"):
+            return "quit"
+        if key == " ":
+            return "pause"
+
+        issue(bus, can_ids, target, torque, PLAY_VEL, servos)
+        if not can_ids:
+            return "reached"
+
+        mid = can_ids[cursor % len(can_ids)]
+        cursor += 1
+        pos = _poll_one_deg(bus, mid)
+        if pos is not None:
+            fresh[mid] = (time.monotonic(), pos)
+
+        far: list[tuple[int, float]] = []
+        missing: list[int] = []
+        now = time.monotonic()
+        for joint_id in can_ids:
+            item = fresh.get(joint_id)
+            if item is None or now - item[0] > 1.5:
+                missing.append(joint_id)
+                continue
+            err = abs(item[1] - target[joint_id])
+            if err > tol_deg:
+                far.append((joint_id, err))
+
+        if not missing and not far:
+            return "reached"
+
+        if now - t0 >= timeout_s:
+            detail = []
+            if missing:
+                detail.append(f"无反馈 {missing}")
+            if far:
+                detail.append(
+                    "偏差 "
+                    + ", ".join(f"{jid}:{err:.1f}°" for jid, err in sorted(far)[:6])
+                )
+            tag = f"{label} " if label else ""
+            print(f"关键帧超时（>{timeout_s:.0f}s）仍未到 ±{tol_deg}°：{tag}{'; '.join(detail)}", flush=True)
+            return "timeout"
+
+        if now - last_print > 1.0:
+            last_print = now
+            if far or missing:
+                bits = []
+                if missing:
+                    bits.append(f"等反馈 {missing}")
+                if far:
+                    bits.append(
+                        " ".join(f"{jid}:{err:.1f}°" for jid, err in sorted(far)[:4])
+                    )
+                tag = f"{label} " if label else ""
+                print(f"等待到位 {tag}±{tol_deg}°  {'; '.join(bits)}", flush=True)
+
+        time.sleep(period)
+
+
 def playback(
     bus,
     cfg: dict,
@@ -451,7 +610,8 @@ def playback(
     frames: list[dict[int, float]],
     keys: Keys,
     servos: ServoTwin | None,
-) -> None:
+) -> dict[int, float]:
+    """播放主循环。返回退出时的指令角，供后续进 unload。"""
     torque = abs(float(cfg.get("torque_nm", 2.0)))
     approach_s = max(0.5, float(cfg.get("transition_s", 3.0)))
     track_ids = playable_ids(list(frames[0]))
@@ -459,8 +619,13 @@ def playback(
     idle_deg = load_idle_deg(cfg, can_ids, servo_ids)
     # 孪生 CSV 是 URDF 弧度 → 乘符号变成电机度后再插值。
     frames_deg = [sim_rad_to_motor_deg(frame, track_ids) for frame in frames]
+    n_frames = len(frames_deg)
     print(
         "轨迹已按仿真→电机符号转换；drive 待机姿态仍用 pose_config 电机角。",
+        flush=True,
+    )
+    print(
+        f"播放按关键帧推进：CAN 关节到位 ±{KEYFRAME_TOL_DEG}° 后再进下一帧（共 {n_frames} 帧）。",
         flush=True,
     )
     for mid in can_ids:
@@ -473,27 +638,28 @@ def playback(
     for mid in servo_ids:
         origin.setdefault(mid, idle_deg.get(mid, 0.0))
 
-    print(f"{approach_s:.0f} 秒进入 {IDLE_POSE}（长按 Y 同姿态）。按 q 取消。", flush=True)
+    print(f"{approach_s:.0f} 秒进入 {IDLE_POSE}（长按 Y 同姿态）。按 q 则先 unload 再卸力。", flush=True)
     ok, hold = blend_deg(
         bus, can_ids, origin, idle_deg, track_ids, approach_s, torque, PLAY_VEL, keys, servos
     )
     if not ok:
-        print("已取消。")
-        return
+        print("取消进入 drive，改为卸力流程。", flush=True)
+        return hold
 
-    duration = times[-1]
     period = 1.0 / PLAY_HZ
-    # idle：在 drive 保持，等播放指令；playing / paused：轨迹中。
+    # idle：drive 待机；playing / paused：按关键帧索引推进。
     state = "idle"
-    progress = 0.0
-    seg_t0 = time.monotonic()
-    print(f"已在 {IDLE_POSE} 待机。空格开始播放，播放中空格暂停/继续，q 卸力退出。", flush=True)
+    frame_i = 0
+    print(
+        f"已在 {IDLE_POSE} 待机。空格开始播放，播放中空格暂停/继续，q 先 unload 再卸力。",
+        flush=True,
+    )
 
     while True:
         key = keys.poll()
         if key in ("q", "Q"):
-            print("播放结束。")
-            return
+            print("退出播放。", flush=True)
+            return hold
 
         if key == " ":
             if state == "idle":
@@ -511,24 +677,37 @@ def playback(
                     servos,
                 )
                 if not ok:
-                    print("已取消。")
-                    return
+                    print("取消过渡，改为卸力流程。", flush=True)
+                    return hold
+                result = wait_keyframe(
+                    bus,
+                    can_ids,
+                    frames_deg[0],
+                    torque,
+                    keys,
+                    servos,
+                    label="起点",
+                )
+                hold = dict(frames_deg[0])
+                if result == "quit":
+                    return hold
+                if result == "pause":
+                    state = "paused"
+                    frame_i = 0
+                    print("暂停在起点", flush=True)
+                    continue
                 state = "playing"
-                progress = 0.0
-                seg_t0 = time.monotonic()
-                print("播放", flush=True)
+                frame_i = 1  # 起点已确认到位
+                print("播放（关键帧到位制）", flush=True)
             elif state == "playing":
-                progress = min(duration, time.monotonic() - seg_t0)
                 state = "paused"
-                print("暂停", flush=True)
+                print(f"暂停 @ 帧 {frame_i + 1}/{n_frames}", flush=True)
             elif state == "paused":
                 state = "playing"
-                seg_t0 = time.monotonic() - progress
-                print("继续", flush=True)
+                print(f"继续 @ 帧 {frame_i + 1}/{n_frames}", flush=True)
 
         if state == "playing":
-            elapsed = time.monotonic() - seg_t0
-            if elapsed >= duration:
+            if frame_i >= n_frames:
                 hold = dict(frames_deg[-1])
                 print(f"播完。{approach_s:.0f} 秒回 {IDLE_POSE} 待机。", flush=True)
                 ok, hold = blend_deg(
@@ -544,13 +723,43 @@ def playback(
                     servos,
                 )
                 if not ok:
-                    print("已取消。")
-                    return
+                    print("取消回 drive，改为卸力流程。", flush=True)
+                    return hold
                 state = "idle"
-                progress = 0.0
+                frame_i = 0
                 print(f"已在 {IDLE_POSE} 待机。空格再播，q 退出。", flush=True)
-            else:
-                hold = sample_at(times, frames_deg, track_ids, elapsed)
+                continue
+
+            hold = dict(frames_deg[frame_i])
+            # 与上一帧几乎相同则跳过等待，避免静止段卡顿。
+            if frame_i > 0:
+                prev = frames_deg[frame_i - 1]
+                max_d = max(abs(hold[mid] - prev[mid]) for mid in can_ids) if can_ids else 0.0
+                if max_d <= KEYFRAME_TOL_DEG:
+                    issue(bus, can_ids, hold, torque, PLAY_VEL, servos)
+                    frame_i += 1
+                    continue
+
+            result = wait_keyframe(
+                bus,
+                can_ids,
+                hold,
+                torque,
+                keys,
+                servos,
+                label=f"{frame_i + 1}/{n_frames}",
+            )
+            if result == "quit":
+                return hold
+            if result == "pause":
+                state = "paused"
+                print(f"暂停 @ 帧 {frame_i + 1}/{n_frames}", flush=True)
+                continue
+            # reached 或 timeout：推进
+            frame_i += 1
+            if frame_i % 25 == 0 or frame_i >= n_frames:
+                print(f"关键帧 {min(frame_i, n_frames)}/{n_frames}", flush=True)
+            continue
 
         issue(bus, can_ids, hold, torque, PLAY_VEL, servos)
         time.sleep(period)
@@ -570,6 +779,30 @@ def list_clips() -> int:
             + (f"  忽略轮子 {ignored}" if ignored else "")
         )
     return 0
+
+
+def _force_can_up(iface: str = "can0") -> None:
+    """PCAN USB 掉线重挂后 can0 常停在 DOWN，强制跑 setup。"""
+    setup = REPO / "motor" / "setup_can0.sh"
+    print(f"强制重启 {iface}: {setup}", flush=True)
+    try:
+        subprocess.check_call([str(setup), iface])
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise SystemExit(f"抬起 {iface} 失败: {exc}") from exc
+
+
+def _open_bus_with_can_retry(scan_cfg: dict):
+    """扫不到关节时重启 can0 再扫一次（应对 PCAN urb abort / DOWN）。"""
+    try:
+        return open_bus(scan_cfg)
+    except SystemExit as first:
+        msg = str(first)
+        if "没有在线关节" not in msg and "处于 DOWN" not in msg and "不存在" not in msg:
+            raise
+        print(f"{msg} → 尝试重启 PCAN 后重扫。", flush=True)
+        iface = str(scan_cfg.get("interface", "can0"))
+        _force_can_up(iface)
+        return open_bus(scan_cfg)
 
 
 def play_clip(path_or_name: str, *, dry_run: bool) -> int:
@@ -593,7 +826,7 @@ def play_clip(path_or_name: str, *, dry_run: bool) -> int:
     bus = None
     online: list[int] = []
     if can_ids:
-        bus, online = open_bus(scan_cfg)
+        bus, online = _open_bus_with_can_retry(scan_cfg)
         missing = [mid for mid in can_ids if mid not in online]
         if missing:
             if bus is not None:
@@ -602,20 +835,39 @@ def play_clip(path_or_name: str, *, dry_run: bool) -> int:
         can_ids = [mid for mid in can_ids if mid in online]
     servos = open_servos(servo_ids, cfg)
     keys = Keys()
+    released = False
+    hold: dict[int, float] = {}
     try:
         if bus is None:
             raise SystemExit("没有可播放的 CAN 关节。")
-        playback(bus, cfg, can_ids, times, frames, keys, servos)
+        hold = playback(bus, cfg, can_ids, times, frames, keys, servos)
+        torque = abs(float(cfg.get("torque_nm", 2.0)))
+        safe_release(bus, cfg, can_ids, hold, torque, servos, keys)
+        released = True
+        servos = None  # 已在 safe_release 里关掉
+    except KeyboardInterrupt:
+        print("\n中断：先 unload 再卸力。", flush=True)
+        if bus is not None and can_ids:
+            if not hold:
+                hold = read_degrees(bus, can_ids, strict=False)
+            torque = abs(float(cfg.get("torque_nm", 2.0)))
+            try:
+                safe_release(bus, cfg, can_ids, hold, torque, servos, keys)
+                released = True
+                servos = None
+            except Exception as exc:
+                print(f"安全卸力失败: {exc}", flush=True)
     finally:
         keys.close()
         if servos is not None:
             servos.release()
         if bus is not None:
-            for mid in online:
-                try:
-                    bus.disable(mid)
-                except OSError:
-                    pass
+            if not released:
+                for mid in online:
+                    try:
+                        bus.disable(mid)
+                    except OSError:
+                        pass
             bus.close()
     return 0
 

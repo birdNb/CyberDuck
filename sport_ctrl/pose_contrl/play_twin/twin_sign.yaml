@@ -50,8 +50,8 @@ signs:
     note: 左髋 yaw
   11:
     name: head_pitch_joint
-    sign: -1
-    note: 头俯仰（实机相对仿真反了）
+    sign: 1
+    note: 头俯仰；与 drive/孪生绝对值同号（取反会打乱与 12 的时序）
   12:
     name: neck_pitch_joint
     sign: 1
