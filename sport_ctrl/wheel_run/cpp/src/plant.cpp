@@ -139,6 +139,10 @@ struct LateralFrame {
     bool running = false;
     bool send_pos = false;
     std::array<float, 8> pos{};
+    float neck = 0.f;
+    float head_pitch = 0.f;
+    float wheel_left = 0.f;   // CAN 6，电机 rad/s。
+    float wheel_right = 0.f;  // CAN 1，电机 rad/s。
     LateralLogSample log;
 };
 
@@ -1363,9 +1367,15 @@ void* can_thread(void* arg) {
             if (first_half) {
                 // 两个 CAN 时隙使用同一份 50 Hz 策略帧；失能判定仍每 10 ms 取最新状态。
                 lateral_cycle = lateral;
-                // 横移接管、执行、回位全程发零速，不执行模型的踝动作。
-                lateral_zero_ok = send_zero_pair();
-                if (!lateral_zero_ok) s->lateral_tx_failed.store(true);
+                if (lateral.running && allowed()) {
+                    const bool wheels = sent((s->online & bit(6)) && send_velocity(6, lateral.wheel_left)) &&
+                                        sent((s->online & bit(1)) && send_velocity(1, lateral.wheel_right));
+                    lateral_zero_ok = wheels;
+                    if (!wheels) send_zero_pair();
+                } else {
+                    lateral_zero_ok = send_zero_pair();
+                    if (!lateral_zero_ok) s->lateral_tx_failed.store(true);
+                }
                 next_lateral_wheel_ns = slot_ns + kLateralFrameNs;
             }
             // 进入/退出的两组腿从下一组首拍同步，不能在后半拍重用已撤销的步态目标。
@@ -1373,11 +1383,17 @@ void* can_thread(void* arg) {
             if (lateral_zero_ok && valid && same_mode && lateral.send_pos && lateral_cycle.send_pos &&
                 (lateral.direction == 0 || allowed())) {
                 const int start = first_half ? 0 : 4;
+                const float speed = lateral.running ? kLateralLegSpeed : kLateralApproachSpeed;
                 for (int i = start; i < start + 4; ++i) {
-                    const int id = kLateralId[i];
-                    if (!sent(send_body_position(s, guards[id], id, lateral_cycle.pos[i],
-                                                 lateral.running ? kLateralLegSpeed : 1.f,
-                                                 std::min(s->args.torque, kLateralEffort), false))) break;
+                    const int id = kLateralId[kLateralLegEntity[i]];
+                    if (!sent(send_body_position(s, guards[id], id, lateral_cycle.pos[i], speed,
+                                                 kLateralEffort, false))) break;
+                }
+                if (first_half) {
+                    sent(send_body_position(s, guards[11], 11, lateral_cycle.head_pitch, speed,
+                                            kLateralHeadEffort, false));
+                    sent(send_body_position(s, guards[12], 12, lateral_cycle.neck, speed,
+                                            kLateralHeadEffort, false));
                 }
             }
         } else if (ph == PhDrive) {
@@ -1437,7 +1453,7 @@ void* can_thread(void* arg) {
         // 只有真正在出力的运动阶段才查轮/身体状态；wait/stop 只保留采样口。
         if (ph == PhLateral && !wheels_quiet) {
             // 左右交替查询，每路 50 Hz；每个 CAN 时隙只新增一条轮状态请求。
-            const int id = kLateralId[12 + lateral_query_wheel];
+            const int id = kLateralId[lateral_query_wheel ? kLateralRightWheel : kLateralLeftWheel];
             if (s->online & bit(id)) fail(s->bus->send_status(id));
             lateral_query_wheel ^= 1;
             last_wheel_q = t0;
@@ -2323,7 +2339,7 @@ bool tick_lateral(State* s, const PadSnap& pad, uint32_t ph) {
     {
         Lock lk(s->mu_fb);
         for (int i = 0; i < 14; ++i) {
-            if (i == 10 || i == 11) continue;  // 头部舵机不在 CAN 上。
+            if (i == 7 || i == 8) continue;  // 头 yaw/roll 舵机不在 CAN 上。
             fb[i] = s->fb[kLateralId[i]];
             fresh &= fb[i].t_pos_ns && !age_exceeds(now, fb[i].t_pos_ns, ph == PhDrive ? 240000000 : 150000000) &&
                      fb[i].fault == 0 && std::isfinite(fb[i].position) && std::isfinite(fb[i].velocity);
@@ -2335,7 +2351,8 @@ bool tick_lateral(State* s, const PadSnap& pad, uint32_t ph) {
                            std::isfinite(imu.accel_m_s2) && gyro < 4.f;
     const bool quiet_accel = lateral_accel_quiet(imu.accel_m_s2);
     const bool upright = imu_valid && quiet_accel && lateral_tilt_allowed(imu.projected[2], gxy, false);
-    const bool still = std::fabs(fb[12].velocity) < .5f && std::fabs(fb[13].velocity) < .5f;
+    const bool still = std::fabs(fb[kLateralLeftWheel].velocity) < .5f &&
+                       std::fabs(fb[kLateralRightWheel].velocity) < .5f;
     const bool neutral = lateral_manual_centered(pad);
     auto& run = s->lateral_run;
 
@@ -2360,15 +2377,16 @@ bool tick_lateral(State* s, const PadSnap& pad, uint32_t ph) {
         run.frame.direction = dir;
         const float height = load_f(s->height_bits);
         for (int i = 0; i < 8; ++i) {
-            const int id = kLateralId[i];
+            const int id = kLateralId[kLateralLegEntity[i]];
             if (!s->stand.has(id)) return false;
             float goal = s->stand.deg[id];
             if (is_lift(id) && s->lift_ok && s->extended.has(id))
                 goal += height * (s->extended.deg[id] - goal);
             run.return_pos[i] = deg2rad(goal);
-            run.frame.pos[i] = fb[i].position;
+            run.frame.pos[i] = fb[kLateralLegEntity[i]].position;
         }
-        run.held_head = {fb[8].position, fb[9].position, deg2rad(show.servo_yaw), deg2rad(show.servo_roll)};
+        run.frame.neck = fb[kLateralNeck].position;
+        run.frame.head_pitch = fb[kLateralHeadPitch].position;
         s->lateral.reset();
         s->lateral_tx_failed.store(false);
         s->lateral_hold_lost.store(false);
@@ -2379,7 +2397,7 @@ bool tick_lateral(State* s, const PadSnap& pad, uint32_t ph) {
             s->lateral_frame = run.frame;
         }
         s->show_epoch.fetch_add(1);
-        std::printf("横移：%s。双轮锁零速，过渡到训练站姿后接管八路腿；松开 RT 或右摇杆退出。\n",
+        std::printf("横移：%s。先到侧移站姿并保持头颈，再执行腿和轮；松开 RT 或右摇杆退出。\n",
                     dir > 0 ? "左" : "右");
         return true;
     }
@@ -2391,20 +2409,28 @@ bool tick_lateral(State* s, const PadSnap& pad, uint32_t ph) {
     LateralSense sense;
     std::copy_n(imu.gyro, 3, sense.gyro.begin());
     std::copy_n(imu.projected, 3, sense.gravity.begin());
-    for (int i = 0; i < 14; ++i) {
-        float pos = fb[i].position;
-        if (i == 10 || i == 11)
-            pos = show.has_servo ? deg2rad(i == 10 ? show.servo_yaw : show.servo_roll) : run.held_head[i - 8];
-        if (i < 8) sense.relative_pos[i] = lateral_leg_observation(i, pos);
-        else if (i < 12) sense.relative_pos[i] = (pos - run.held_head[i - 8]) * kLateralSign[i];
-        sense.joint_vel[i] = fb[i].velocity * kLateralSign[i];
+    const auto motor_at = [&](int entity) {
+        if (entity == 7) return deg2rad(show.servo_yaw);
+        if (entity == 8) return deg2rad(show.servo_roll);
+        return fb[entity].position;
+    };
+    for (int i = 0; i < 12; ++i) {
+        const int entity = kLateralPosEntity[i];
+        sense.relative_pos[i] = motor_at(entity) * kLateralSign[entity] - kLateralHome[entity];
     }
-    // 实机外壳采用自己的头颈保持角；观测用该保持位的相对量，不把不同的绝对安装角喂给模型。
-    const bool head_still = std::all_of(sense.relative_pos.begin() + 8, sense.relative_pos.end(),
-                                        [](float q) { return std::fabs(q) < .16f; });
+    for (int i = 0; i < 14; ++i) {
+        const float velocity = i == 7 || i == 8 ? 0.f : fb[i].velocity;
+        sense.joint_vel[i] = velocity * kLateralSign[i];
+    }
+    // 舵机不参与侧移动作；头俯仰和脖子在进入后要到达训练位，运行中偏离才退出。
+    bool head_still = std::fabs(show.servo_yaw) < 14.f && std::fabs(show.servo_roll) < 14.f;
     const bool running = run.mode == LateralRun::Run;
+    if (running) {
+        for (const int entity : {kLateralNeck, kLateralHeadPitch, 7, 8})
+            head_still &= std::fabs(motor_at(entity) * kLateralSign[entity] - kLateralHome[entity]) < .35f;
+    }
     const bool attitude_ok = imu_valid && lateral_tilt_allowed(imu.projected[2], gxy, running);
-    const bool timed_out = run.mode == LateralRun::Approach && now - run.started > 6000000000ull;
+    const bool timed_out = run.mode == LateralRun::Approach && now - run.started > 12000000000ull;
     const auto accel_event = run.accel_guard.step(imu.accel_m_s2, now);
     frame.log.requested.reset();
     frame.log.applied.reset();
@@ -2416,6 +2442,7 @@ bool tick_lateral(State* s, const PadSnap& pad, uint32_t ph) {
         frame.direction = 0;
         frame.running = false;
         frame.send_pos = false;
+        frame.wheel_left = frame.wheel_right = 0.f;
         s->lateral.reset();
     };
     if (run.mode != LateralRun::Recover &&
@@ -2450,17 +2477,31 @@ bool tick_lateral(State* s, const PadSnap& pad, uint32_t ph) {
         Lock lk(s->mu_cmd);
         if (s->phase.load() == PhLateral) s->lateral_frame = frame;
     };
-    const bool braked = still && std::min(fb[12].t_pos_ns, fb[13].t_pos_ns) >= run.brake_after;
+    const bool braked = still && std::min(fb[kLateralLeftWheel].t_pos_ns, fb[kLateralRightWheel].t_pos_ns) >= run.brake_after;
     if (run.mode == LateralRun::Approach) {
         if (braked) {
             bool arrived = true;
-            for (int i = 0; i < 8; ++i) {
-                if (!frame.send_pos) frame.pos[i] = fb[i].position;
-                const float target = lateral_leg_target(i, 0.f);
-                frame.pos[i] = ramp(frame.pos[i], target, .55f, .02f);
-                arrived &= std::fabs(frame.pos[i] - target) < .005f &&
-                           std::fabs(fb[i].position - target) < .09f && std::fabs(fb[i].velocity) < .6f;
+            const float neck_target = lateral_fixed_motor(kLateralNeck);
+            const float head_target = lateral_fixed_motor(kLateralHeadPitch);
+            if (!frame.send_pos) {
+                frame.neck = fb[kLateralNeck].position;
+                frame.head_pitch = fb[kLateralHeadPitch].position;
             }
+            frame.neck = ramp(frame.neck, neck_target, kLateralApproachSpeed, .02f);
+            frame.head_pitch = ramp(frame.head_pitch, head_target, kLateralApproachSpeed, .02f);
+            arrived &= std::fabs(frame.neck - neck_target) < .005f &&
+                       std::fabs(fb[kLateralNeck].position - neck_target) < .09f &&
+                       std::fabs(frame.head_pitch - head_target) < .005f &&
+                       std::fabs(fb[kLateralHeadPitch].position - head_target) < .09f;
+            for (int i = 0; i < 8; ++i) {
+                const int entity = kLateralLegEntity[i];
+                if (!frame.send_pos) frame.pos[i] = fb[entity].position;
+                const float target = lateral_leg_target(i, 0.f);
+                frame.pos[i] = ramp(frame.pos[i], target, kLateralApproachSpeed, .02f);
+                arrived &= std::fabs(frame.pos[i] - target) < .005f &&
+                           std::fabs(fb[entity].position - target) < .09f && std::fabs(fb[entity].velocity) < .6f;
+            }
+            frame.wheel_left = frame.wheel_right = 0.f;
             frame.send_pos = true;
             if (!arrived || !quiet_accel || gyro >= .5f || gxy >= .18f) run.stable_since = 0;
             else if (!run.stable_since) run.stable_since = now;
@@ -2469,10 +2510,10 @@ bool tick_lateral(State* s, const PadSnap& pad, uint32_t ph) {
                 run.started = now;
                 run.next_report = now;  // 立即记录首个策略帧，短测也留下诊断。
                 std::array<float, 8> measured{};
-                for (int i = 0; i < 8; ++i) measured[i] = fb[i].position;
+                for (int i = 0; i < 8; ++i) measured[i] = fb[kLateralLegEntity[i]].position;
                 run.motion.reset(measured);
-                std::printf("横移：训练站姿已到位，开始 50 Hz 腿部动作、1 秒渐入（vy ±%.2f m/s，双轮锁零速）。\n",
-                            kLateralSpeed);
+                std::printf("横移：侧移站姿已到位，开始 50 Hz 推理、200 ms 渐入（vy ±%.2f m/s，轮速 ±%.0f rad/s，腿力矩 %.0f N·m）。\n",
+                            kLateralSpeed, kLateralWheelMax, kLateralEffort);
             }
         } else {
             run.stable_since = 0;
@@ -2486,21 +2527,37 @@ bool tick_lateral(State* s, const PadSnap& pad, uint32_t ph) {
         run.command_y = ramp(run.command_y, frame.direction * kLateralSpeed, kLateralAccel, .02f);
         LateralAction action;
         if (s->lateral.step(sense, run.command_y, action)) {
-            const auto applied = run.motion.step(action, now - run.started);
-            s->lateral.remember_applied(applied);
+            run.motion.step(action, now - run.started);
+            s->lateral.remember_wheels(run.motion.wheel[0], run.motion.wheel[1]);
             frame.pos = run.motion.leg;
+            frame.wheel_left = run.motion.wheel[0];
+            frame.wheel_right = run.motion.wheel[1];
+            frame.neck = lateral_fixed_motor(kLateralNeck);
+            frame.head_pitch = lateral_fixed_motor(kLateralHeadPitch);
+            LateralAction applied{};
+            for (int i = 0; i < 8; ++i) {
+                const int entity = kLateralLegEntity[i];
+                applied[i] = (frame.pos[i] * kLateralSign[entity] - kLateralHome[entity]) / kLateralPosScale;
+            }
+            applied[8] = frame.wheel_left * kLateralSign[kLateralLeftWheel] / kLateralWheelScale;
+            applied[9] = frame.wheel_right * kLateralSign[kLateralRightWheel] / kLateralWheelScale;
+            std::array<float, 8> targets{};
+            for (int i = 0; i < 8; ++i) targets[i] = lateral_leg_target(i, action[i]);
             frame.log.requested = action;
             frame.log.applied = applied;
+            frame.log.target_rad = targets;
+            frame.log.sent_rad = frame.pos;
             frame.running = true;
             frame.send_pos = true;
             publish();
             if (now >= run.next_report) {
-                std::printf("横移输出：vy=%+.3f m/s，轮1/6 模型请求 %+.2f/%+.2f、已屏蔽为零、实测 %+.2f/%+.2f rad/s，"
-                            "髋4/9 目标 %+.1f/%+.1f°、实测 %+.1f/%+.1f°、反馈 %+.2f/%+.2f N·m。\n",
-                            run.command_y, lateral_wheel_request(0, action[8]), lateral_wheel_request(1, action[9]),
-                            fb[12].velocity, fb[13].velocity,
-                            rad2deg(frame.pos[1]), rad2deg(frame.pos[5]), rad2deg(fb[1].position),
-                            rad2deg(fb[5].position), fb[1].torque, fb[5].torque);
+                std::printf("横移输出：vy=%+.3f m/s，轮6/1 下发 %+.2f/%+.2f、实测 %+.2f/%+.2f rad/s，"
+                            "髋9/4 目标 %+.1f/%+.1f°、实测 %+.1f/%+.1f°、反馈 %+.2f/%+.2f N·m。\n",
+                            run.command_y, frame.wheel_left, frame.wheel_right,
+                            fb[kLateralLeftWheel].velocity, fb[kLateralRightWheel].velocity,
+                            rad2deg(frame.pos[1]), rad2deg(frame.pos[5]),
+                            rad2deg(fb[kLateralLegEntity[1]].position), rad2deg(fb[kLateralLegEntity[5]].position),
+                            fb[kLateralLegEntity[1]].torque, fb[kLateralLegEntity[5]].torque);
                 run.next_report = now + 1000000000ull;
             }
             return true;
@@ -2517,11 +2574,12 @@ bool tick_lateral(State* s, const PadSnap& pad, uint32_t ph) {
     }
     bool arrived = true;
     for (int i = 0; i < 8; ++i) {
-        if (!frame.send_pos) frame.pos[i] = fb[i].position;
+        const int entity = kLateralLegEntity[i];
+        if (!frame.send_pos) frame.pos[i] = fb[entity].position;
         const float target = run.return_pos[i];
-        frame.pos[i] = ramp(frame.pos[i], target, .55f, .02f);
-        arrived &= std::fabs(frame.pos[i] - target) < .005f && std::fabs(fb[i].position - target) < .09f &&
-                   std::fabs(fb[i].velocity) < .6f;
+        frame.pos[i] = ramp(frame.pos[i], target, kLateralApproachSpeed, .02f);
+        arrived &= std::fabs(frame.pos[i] - target) < .005f && std::fabs(fb[entity].position - target) < .09f &&
+                   std::fabs(fb[entity].velocity) < .6f;
     }
     frame.send_pos = true;
     publish();
@@ -2532,7 +2590,7 @@ bool tick_lateral(State* s, const PadSnap& pad, uint32_t ph) {
         uint32_t expected = PhLateral;
         if (s->phase.compare_exchange_strong(expected, PhDrive)) {
             for (int i = 0; i < 8; ++i)
-                put_deg(s, kLateralId[i], rad2deg(run.return_pos[i]), 1.f, s->args.torque);
+                put_deg(s, kLateralId[kLateralLegEntity[i]], rad2deg(run.return_pos[i]), 1.f, s->args.torque);
             s->show_epoch.fetch_add(1);
             std::printf("横移：已回轮行，交还控制权。\n");
         }
@@ -2742,8 +2800,9 @@ int run(const Args& args) {
         if (!s->imu || args.wheel_hz != 100 || args.swap_wheels) {
             std::fprintf(stderr, "横移禁用：需要 IMU、100 Hz CAN 节拍和原厂左右轮接线。\n");
         } else if (s->lateral.load(args.lateral_model)) {
-            std::printf("横移策略已载入：%s。50 Hz，8 路腿，1 秒渐入，双轮锁零速。"
-                        "站稳后按住 RT，再左右拨右摇杆。\n", args.lateral_model.c_str());
+            std::printf("横移策略已载入：%s。50 Hz，侧移 v1，vy ±%.2f m/s，轮速 ±%.0f rad/s，腿力矩 %.0f N·m。"
+                        "站稳后按住 RT，再左右拨右摇杆。\n",
+                        args.lateral_model.c_str(), kLateralSpeed, kLateralWheelMax, kLateralEffort);
         } else {
             std::fprintf(stderr, "横移权重加载失败：%s。普通轮行仍可用。\n", args.lateral_model.c_str());
         }

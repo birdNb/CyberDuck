@@ -25,6 +25,7 @@ struct LateralLogSample {
     LateralSense sense;
     float accel = 0.f, command_y = 0.f, authority = 0.f;
     std::optional<LateralAction> requested, applied;  // 训练坐标；实际发送轮速另有列。
+    std::optional<std::array<float, 8>> target_rad, sent_rad;  // 电机坐标：策略目标、实际下发。
 };
 
 struct MotionLogSample {

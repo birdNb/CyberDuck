@@ -12,42 +12,61 @@ namespace wheel {
 constexpr float kLateralCenter = 0.12f;
 constexpr float kLateralStart = 0.35f;
 constexpr float kLateralHold = 0.20f;  // 退出阈值低于触发阈值，避免手柄波动反复切换。
-constexpr float kLateralSpeed = 0.30f;  // 横向指令在训练范围内。
-constexpr float kLateralAccel = 0.05f;  // 与训练时的横向指令斜坡一致。
-constexpr float kLateralWheelScale = 10.f;
-constexpr float kLateralWheelMax = 20.f;
-constexpr float kLateralEffort = 2.f;
+constexpr float kLateralSpeed = 0.08f;  // 侧移契约的横向指令范围。
+constexpr float kLateralAccel = 0.08f;
+constexpr float kLateralPosScale = 0.5f;
+constexpr float kLateralWheelScale = 20.f;
+constexpr float kLateralWheelMax = 10.f;  // 先用契约建议值的一半试侧移。
+constexpr float kLateralWheelAccel = 80.f;
+constexpr float kLateralEffort = 4.f;       // 8 个腿关节。0x1F 不发 Kp，力矩上限是能加的刚度。
+constexpr float kLateralHeadEffort = 2.f;
 constexpr float kLateralLegSpeed = 8.f;
-constexpr uint64_t kLateralBlendNs = 1000000000;
+constexpr float kLateralApproachSpeed = 0.8f;
+constexpr uint64_t kLateralBlendNs = 200000000;
 constexpr uint64_t kLateralAccelTripNs = 120000000;
 constexpr uint64_t kLateralFrameNs = 20000000;
 constexpr uint64_t kLateralDeadlineNs = 75000000;
+constexpr float kLateralTiltCos = 0.8660254f;  // cos(30°)，契约要求超过 30° 停止。
 
-// 训练顺序，不使用普通轮行的符号/可交换轮号。
-constexpr std::array<int, 14> kLateralId{5, 4, 3, 2, 10, 9, 8, 7, 12, 11, 13, 14, 1, 6};
-constexpr std::array<float, 14> kLateralSign{1, -1, -1, 1, -1, 1, 1, -1, 1, 1, 1, 1, -1, 1};
-constexpr std::array<float, 8> kLateralHome{0, 0, .49f, -.444f, 0, 0, .49f, -.444f};
-constexpr std::array<float, 8> kLateralScale{.1f, .1f, .2f, .2f, .1f, .1f, .2f, .2f};
-constexpr std::array<float, 8> kLateralJointLimit{.436f, .384f, 1.571f, 1.571f, .436f, .384f, 1.571f, 1.571f};
+// 实体顺序：左腿 4、左轮、头颈 4、右腿 4、右轮。仿真角 = 符号 × 电机角。
+constexpr std::array<int, 14> kLateralId{10, 9, 8, 7, 6, 12, 11, 13, 14, 5, 4, 3, 2, 1};
+// 12 号脖子的实机方向与侧移训练表相反，和起身策略一样取 -1。11 号头俯仰保持 +1。
+constexpr std::array<float, 14> kLateralSign{-1, 1, 1, -1, 1, -1, 1, 1, 1, 1, -1, -1, 1, -1};
+constexpr std::array<float, 14> kLateralHome{
+    0, 0, 1.134464f, -1.151917f, 0, -1.521229f, 1.451416f, 0, 0, 0, 0, 1.134464f, -1.151917f, 0};
+constexpr std::array<int, 12> kLateralPosEntity{0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12};
+constexpr std::array<int, 8> kLateralLegEntity{0, 1, 2, 3, 9, 10, 11, 12};
+constexpr std::array<int, 10> kLateralActionId{10, 9, 8, 7, 5, 4, 3, 2, 6, 1};
+constexpr std::array<float, 8> kLateralLegLimit{.436f, .384f, 1.571f, 1.571f, .436f, .384f, 1.571f, 1.571f};
+constexpr int kLateralLeftWheel = 4;
+constexpr int kLateralRightWheel = 13;
+constexpr int kLateralNeck = 5;
+constexpr int kLateralHeadPitch = 6;
 
-constexpr float lateral_leg_observation(int i, float measured) {
-    return measured * kLateralSign[i] - kLateralHome[i];
+constexpr float lateral_leg_target(int action, float raw) {
+    const int entity = kLateralLegEntity[action];
+    const float limit = kLateralLegLimit[action];
+    const float sim = std::clamp(kLateralHome[entity] + kLateralPosScale * raw, -limit, limit);
+    return sim * kLateralSign[entity];
 }
 
-constexpr float lateral_leg_target(int i, float action) {
-    const float limit = kLateralJointLimit[i];
-    const float target = kLateralHome[i] + kLateralScale[i] * std::clamp(action, -1.f, 1.f);
-    return std::clamp(target, -limit, limit) * kLateralSign[i];
+constexpr float lateral_wheel_motor(int wheel, float raw) {
+    const int entity = wheel == 0 ? kLateralLeftWheel : kLateralRightWheel;
+    const float sim = std::clamp(kLateralWheelScale * raw, -kLateralWheelMax, kLateralWheelMax);
+    return sim * kLateralSign[entity];
 }
 
-// 仅用于记录策略原本请求的轮速；横移 CAN 路径不接收该值。
-constexpr float lateral_wheel_request(int i, float action) {
-    return std::clamp(kLateralWheelScale * action, -kLateralWheelMax, kLateralWheelMax) * kLateralSign[i + 12];
+constexpr float lateral_wheel_action(int wheel, float motor_vel) {
+    const int entity = wheel == 0 ? kLateralLeftWheel : kLateralRightWheel;
+    return motor_vel * kLateralSign[entity] / kLateralWheelScale;
 }
+
+constexpr float lateral_fixed_motor(int entity) { return kLateralHome[entity] * kLateralSign[entity]; }
 
 inline bool lateral_tilt_allowed(float gz, float gxy, bool running) {
-    // 仿真 bad_orientation：机体重力方向夹角不超过 60°。进出步态仍要求站稳。
-    return std::isfinite(gz) && std::isfinite(gxy) && (running ? gz <= -.5f : gz < -.85f && gxy < .35f);
+    // 运行中按契约 30°；进出步态仍要求更直立。
+    return std::isfinite(gz) && std::isfinite(gxy) &&
+           (running ? gz <= -kLateralTiltCos && gxy <= .5f : gz < -.85f && gxy < .35f);
 }
 
 inline int lateral_direction(float axis) {
@@ -86,18 +105,19 @@ private:
 
 struct LateralSense {
     std::array<float, 3> gyro{}, gravity{};
-    std::array<float, 12> relative_pos{};  // 腿以训练 HOME 为零位；头颈以当前外壳保持位近似。
-    std::array<float, 14> joint_vel{};
+    std::array<float, 12> relative_pos{};  // 位置观测顺序，值为仿真角减 HOME。
+    std::array<float, 14> joint_vel{};     // 实体顺序的仿真角速度。
 };
 
-using LateralObs = std::array<float, 225>;
+using LateralObs = std::array<float, 59>;
 using LateralAction = std::array<float, 10>;
 
 struct LateralMotion {
     void reset(const std::array<float, 8>& measured);
-    LateralAction step(const LateralAction& requested, uint64_t elapsed_ns);
+    void step(const LateralAction& requested, uint64_t elapsed_ns);
 
     std::array<float, 8> leg{}, start{};
+    std::array<float, 2> wheel{};  // 电机坐标：CAN 6 左、CAN 1 右。
     float authority = 0.f;
 };
 
@@ -114,16 +134,18 @@ public:
     bool load(const std::string& path);
     bool ready() const { return !weights_.empty(); }
     bool infer(const LateralObs& obs, LateralAction& action) const;
-    void reset() { count_ = 0; previous_ = {}; }
-    LateralObs observe(const LateralSense& sense, float command_y);
+    void reset() { phase_ = 0.f; previous_ = {}; }
+    LateralObs observe(const LateralSense& sense, float command_y) const;
     bool step(const LateralSense& sense, float command_y, LateralAction& action);
-    void remember_applied(const LateralAction& action) { previous_ = action; }
+    void remember_wheels(float left_motor, float right_motor) {
+        previous_[8] = lateral_wheel_action(0, left_motor);
+        previous_[9] = lateral_wheel_action(1, right_motor);
+    }
 
 private:
     std::vector<float> weights_;
-    std::array<std::array<float, 45>, 5> history_{};
     LateralAction previous_{};
-    unsigned count_ = 0;
+    float phase_ = 0.f;
 };
 
 int lateral_self_test(const std::string& path);

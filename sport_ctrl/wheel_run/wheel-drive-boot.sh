@@ -8,7 +8,7 @@ ROOT="$(cd "${HERE}/../.." && pwd -P)"
 MOTOR="${ROOT}/motor"
 IFACE="can0"
 BIN="${ROOT}/build-wheel/sport_ctrl/wheel_run/cpp/wheel_drive"
-LATERAL_MODEL="${ROOT}/sport_ctrl/policies/cyberduck_v2_lateral/actor_5999.bin"
+LATERAL_MODEL="${ROOT}/sport_ctrl/policies/cyberduck_side_step_v1/actor.bin"
 
 # 同盘改目录名，保留历史。新旧目录同时存在时不覆盖任何日志。
 legacy_logs="${HERE}/logs"

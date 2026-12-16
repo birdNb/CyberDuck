@@ -26,7 +26,7 @@ constexpr std::size_t kKeepFiles = 20;
 constexpr auto kSamplePeriod = milliseconds(20);
 constexpr auto kSensorPeriod = milliseconds(200);
 constexpr std::size_t kLateralColumns = 5 + 6 + LateralSense{}.relative_pos.size() +
-                                        LateralSense{}.joint_vel.size() + 2 * LateralAction{}.size();
+                                        LateralSense{}.joint_vel.size() + 2 * LateralAction{}.size() + 16;
 std::string session_header() {
     std::string header =
         "timestamp,cpu_busy_pct,cpu_core_peak_pct,gpu_busy_pct,cpu_max_c,gpu_max_c,npu_max_c,voltage_v,battery_pct"
@@ -40,11 +40,12 @@ std::string session_header() {
     }
     header += ",lateral_policy_ns,lateral_mode,lateral_accel_m_s2,lateral_vy_m_s,lateral_authority"
               ",lateral_gyro_x,lateral_gyro_y,lateral_gyro_z,lateral_g_x,lateral_g_y,lateral_g_z";
-    for (unsigned i = 0; i < 12; ++i) header += ",lateral_q_rel_" + std::to_string(kLateralId[i]);
+    for (const int entity : kLateralPosEntity) header += ",lateral_q_rel_" + std::to_string(kLateralId[entity]);
     for (const int id : kLateralId) header += ",lateral_qd_" + std::to_string(id);
     for (const char* name : {",lateral_requested_", ",lateral_applied_"})
-        for (unsigned i = 0; i < LateralAction{}.size(); ++i)
-            header += name + std::to_string(kLateralId[i < 8 ? i : i + 4]);
+        for (const int id : kLateralActionId) header += name + std::to_string(id);
+    for (const char* name : {",lateral_target_", ",lateral_cmd_"})
+        for (int i = 0; i < 8; ++i) header += name + std::to_string(kLateralActionId[i]) + "_rad";
     return header;
 }
 
@@ -247,6 +248,13 @@ void append_motion(std::string& row, const MotionLogSample& m) {
             row.append(LateralAction{}.size(), ',');
         }
     }
+    for (const auto* joints : {&lat.target_rad, &lat.sent_rad}) {
+        if (*joints) {
+            for (float x : **joints) number(x);
+        } else {
+            row.append(8, ',');
+        }
+    }
 }
 
 std::string timestamp() {
@@ -402,7 +410,7 @@ int health_log_self_test() {
     running.lateral.requested->back() = -2.f;
     std::string row(8, ',');  // 运动字段前的 9 个健康列。
     append_motion(row, running);
-    const std::string run_tail = "-2.00000" + std::string(LateralAction{}.size(), ',');
+    const std::string run_tail = "-2.00000" + std::string(LateralAction{}.size() + 16, ',');
     ok &= std::count(row.begin(), row.end(), ',') == columns_minus_one &&
           row.find(",1200000000,run,0.00000,0.00000,0.25000,") != std::string::npos &&
           row.size() >= run_tail.size() && row.compare(row.size() - run_tail.size(), run_tail.size(), run_tail) == 0;

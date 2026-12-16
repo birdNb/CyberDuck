@@ -75,17 +75,17 @@ sudo env CYBERDUCK_IMU_BUS=iic0 /home/aidlux/cyberDuck/build-wheel/sport_ctrl/wh
 
 ## 横移策略
 
-开机服务用 `--lateral-model` 加载 `sport_ctrl/policies/cyberduck_v2_lateral/actor_5999.bin`。需要有效 IMU、原厂左右轮接线、100 Hz CAN 节拍和新鲜的关节反馈。轮行解锁后，其他运动输入回中、两轮停稳且没有表演动作时才能触发。按住 RT 拨杆后先刹轮，再缓慢过渡到训练站姿；实测到位后开始 50 Hz 推理。未配置模型时，右摇杆横轴保留旧版自转功能。
+开机服务用 `--lateral-model` 加载 `sport_ctrl/policies/cyberduck_side_step_v1/actor.bin`。需要有效 IMU、原厂左右轮接线、100 Hz CAN 节拍和新鲜的关节反馈。轮行解锁后，其他运动输入回中、两轮停稳且没有表演动作时才能触发。按住 RT 拨杆后先刹轮，再过渡到侧移默认站姿和头颈默认位；实测到位后开始 50 Hz 推理。未配置模型时，右摇杆横轴保留旧版自转功能。
 
-横移仅执行 8 个腿关节的模型动作，从实测腿角用约 1 秒渐入，腿目标最大变化率 8 rad/s。过渡、执行、回位期间双轮均只发 `0 rad/s`（不卸力），模型的踝部输出只记日志，不下发；动作历史中的双轮动作也置零。两轮反馈仍按每轮 50 Hz 交替查询。锁轮与仿真腿轮联合模式不同。接管期间暂停 Pitch LQR、升降、侧倾、普通轮行和翻滚/起身；头颈仍保持实机外壳姿态，不由策略控制。松开 RT、摇杆回中或反向、B、断连、陈旧策略帧、故障反馈或发送异常仍立即撤销步态。确认停稳、姿态和反馈允许后回到横移前的轮行高度，等摇杆回中再交还控制权；普通轮行的轮速不受影响。
+策略来自 `cyberduck_side_step_v1`：59 维观测、10 维动作。腿目标是 `HOME + 0.5 × 动作` 并限制在关节范围内。轮速是 `20 × 动作`，实机再限制到 ±10 rad/s，按 80 rad/s² 斜坡下发；下一拍动作历史写实际发出的轮速。8 个腿关节的力矩上限是 4 N·m，头颈仍是 2 N·m。`0x1F` 不携带 Kp/Kd，力矩上限是位置环能用的增益。头颈不在动作里，进入后保持契约默认位，头 yaw/roll 舵机保持回中。观测和动作历史按契约排列，1 Hz 步态时钟从 0 开始。前 200 ms 从实测腿角和零轮速渐入，之后腿目标变化率不超过 8 rad/s。
 
-横向速度输入为训练范围 ±0.30 m/s，按训练斜坡 0.05 m/s² 增加。持 RT 并保持同向摇杆可持续运行，不再按仿真 20 s 回合强退；60° 倾角、陀螺和 IMU 时效检查保持有效。加速度连续 120 ms 不在 6–14 m/s² 内才因普通越界退出；≤3 或 ≥23 m/s² 仍立即退出。进出步态仍需直立、停稳；腿力矩为训练的 2 N·m 或配置的更小值，保留防堵转。实机 `0x1F` 和 `0x1C` 使用电机内环，无法照搬仿真 PD，也没有仿真接触传感器参与终止判断。长按 Y 后的 50 Hz 日志新增策略时间戳、IMU、关节观测、横向指令、整形前后动作，可对照同表的实际发送轮速和反馈。首次实机验证使用防跌支撑。
+横向指令范围是 ±0.08 m/s，1 秒斜坡到满值。运行中机身倾角超过 30° 即退出；加速度连续 120 ms 不在 6–14 m/s²，或出现 ≤3、≥23 m/s² 的冲击，也会退出。松开 RT、摇杆回中或反向、B、断连、陈旧策略帧、故障反馈和发送异常立即停步。确认停稳后回到横移前的轮行高度。普通轮行不受影响。首次实机验证使用防跌支撑。
 
 重新导出和离线加载验证（在仓库根目录）：
 
 ```bash
-python3 sport_ctrl/wheel_run/export_lateral.py --output sport_ctrl/policies/cyberduck_v2_lateral/actor_5999.bin
-build-wheel/sport_ctrl/wheel_run/cpp/wheel_drive --self-test --lateral-model sport_ctrl/policies/cyberduck_v2_lateral/actor_5999.bin
+python3 sport_ctrl/wheel_run/export_side_step.py --output sport_ctrl/policies/cyberduck_side_step_v1/actor.bin
+build-wheel/sport_ctrl/wheel_run/cpp/wheel_drive --self-test --lateral-model sport_ctrl/policies/cyberduck_side_step_v1/actor.bin
 ```
 
 ## Pitch 自平衡

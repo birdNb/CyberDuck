@@ -2,17 +2,23 @@
 """数字孪生动作序列播放器。
 
 解析 play_twin/csv_file 下的关节轨迹 CSV（URDF 弧度），按时序下发到实机。
-1 / 6 号轮子列会被读取但永不输出。13–15 号走串口舵机。
+1 / 6 号轮子列会被读取但永不输出。13–15 号（yaw/roll/嘴）串口舵机参与记录与播放。
 CSV 按 twin_sign.yaml 的符号转成电机角。
 
 启动后先平滑进入 pose_config 的 drive（与轮行长按 Y 同姿态）并待机；
-收到播放指令后再平滑过渡到首帧并播放。帧间用 smootherstep，避免阶跃/过冲。
+收到播放指令后再平滑过渡到首帧，按 50 Hz 时序播放（CSV t_s）。帧间 smootherstep。
 
 用法：
   python3 play.py list
-  python3 play.py play 1854_joints
-  python3 play.py completion --install   # 安装 Tab 补全
-  eval "$(python3 play.py completion)"   # 当前终端生效 → play-twin play <Tab>
+  python3 play.py play moveHead50hz_joints
+  python3 play.py record                 # 示教记录 50 Hz → csv_file
+  python3 play.py completion --install
+
+记录中按键（同 teach）：
+  r  开始/停止记录（无阻尼，卸力跟人掰）
+  c  检查回放（空格播/停）
+  n  命名保存为孪生 CSV
+  q  先 unload 再卸力退出
 
 空格播放/暂停，播完回 drive 待机；q 先到 unload 再卸力（不直接倒地）。
 不要与 wheel_drive 同时开。
@@ -65,16 +71,18 @@ COL_ID = re.compile(r"^id(\d{1,2})(?:_|$)", re.IGNORECASE)
 
 # 与长按 Y 进入轮行相同的默认待机姿态。
 IDLE_POSE = "drive"
+# 控制环频率（发位置）；动作关键帧按 FRAME_HZ / CSV 时间轴播放。
 PLAY_HZ = 100.0
+FRAME_HZ = 50.0
 # 播放时位置环速度上限要够跟轨迹；过渡段仍靠时长控制平滑。
 PLAY_VEL = 8.0
-# 关键帧到位容差与单帧最长等待（超时仍前进并告警，避免卡死）。
-KEYFRAME_TOL_DEG = 0.5
-KEYFRAME_TIMEOUT_S = 5.0
+# 起点到位确认（仅首帧）；播放过程按时序 50Hz，不再每帧卡等到位。
+KEYFRAME_TOL_DEG = 1.0
+KEYFRAME_TIMEOUT_S = 3.0
 
 
-def load_twin_signs(path: Path = SIGN_YAML) -> dict[int, float]:
-    """从 twin_sign.yaml 读取 motor_deg = sign * degrees(urdf_rad)。"""
+def load_twin_meta(path: Path = SIGN_YAML) -> tuple[dict[int, float], dict[int, str]]:
+    """从 twin_sign.yaml 读取符号与关节名。"""
     try:
         import yaml
     except ImportError as exc:
@@ -82,23 +90,55 @@ def load_twin_signs(path: Path = SIGN_YAML) -> dict[int, float]:
     if not path.is_file():
         raise SystemExit(f"缺少方向校准文件: {path}")
     data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    signs = data.get("signs") or data
-    out: dict[int, float] = {}
-    for key, val in signs.items():
+    signs_raw = data.get("signs") or data
+    signs: dict[int, float] = {}
+    names: dict[int, str] = {}
+    for key, val in signs_raw.items():
         mid = int(key)
         if isinstance(val, dict):
             sign = float(val.get("sign", 1))
+            names[mid] = str(val.get("name") or f"joint_{mid}")
         else:
             sign = float(val)
+            names[mid] = f"joint_{mid}"
         if abs(sign) < 1e-9:
             raise SystemExit(f"{path.name}: ID {mid} 的 sign 不能为 0")
-        out[mid] = 1.0 if sign > 0 else -1.0
-    if not out:
+        signs[mid] = 1.0 if sign > 0 else -1.0
+    if not signs:
         raise SystemExit(f"{path.name} 里没有 signs")
-    return out
+    return signs, names
 
 
-SIM_TO_MOTOR_SIGN = load_twin_signs()
+SIM_TO_MOTOR_SIGN, JOINT_NAMES = load_twin_meta()
+NAME_OK = re.compile(r"^[\w\-\u4e00-\u9fff]+$", re.UNICODE)
+# 示教记录列顺序 / 表头：与 moveHead50hz_joints.csv 对齐。
+RECORD_IDS = tuple(range(1, 16))
+TWIN_CSV_HEADER = [
+    "t_s",
+    "id01_r_ankle_joint",
+    "id02_r_calf_joint",
+    "id03_r_hip_pitch_joint",
+    "id04_r_hip_roll_joint",
+    "id05_r_hip_yaw_joint",
+    "id06_l_ankle_joint",
+    "id07_l_calf_joint",
+    "id08_l_hip_pitch_joint",
+    "id09_l_hip_roll_joint",
+    "id10_l_hip_yaw_joint",
+    "id11_head_pitch_joint",
+    "id12_neck_pitch_joint",
+    "id13_head_yaw_joint",
+    "id14_head_roll_joint",
+    "id15_mouth_joint",
+]
+DAMP_NM = 0.08
+
+
+def fmt_twin_num(x: float) -> str:
+    """与编辑器导出一致：0 写成 0，其余用紧凑有效数字。"""
+    if not math.isfinite(x) or abs(x) < 1e-15:
+        return "0"
+    return f"{x:.9g}"
 
 
 class Keys:
@@ -454,9 +494,29 @@ class ServoTwin:
             else:
                 print(f"舵机 ID {mid}（总线 {sid}）无应答，仍会尝试写位置。")
 
+    def arm(self) -> None:
+        """上力矩并写好速度/力矩参数，之后用 write_degrees 只改目标角。"""
+        if not self.ok:
+            return
+        self._armed = True
+        for mid in self.ids:
+            name = self.name_of[mid]
+            try:
+                self.ctrl.torque(name, True)
+                self.ctrl.configure(
+                    name,
+                    speed=0,
+                    acceleration=0,
+                    torque_limit=800 if mid == 15 else 300,
+                )
+            except Exception as exc:
+                print(f"舵机 ID {mid} 上力失败: {exc}", flush=True)
+
     def write_degrees(self, relative_deg: dict[int, float]) -> None:
         if not self.ok:
             return
+        if not getattr(self, "_armed", False):
+            self.arm()
         for mid, deg in relative_deg.items():
             name = self.name_of.get(mid)
             if name is None:
@@ -464,24 +524,47 @@ class ServoTwin:
             cfg = self.ctrl.configs[name]
             if mid == 15:
                 angle = cfg.center_deg + max(0.0, deg)
-                torque_limit = 800
             else:
                 angle = 180.0 + deg
-                torque_limit = 300
             try:
-                self.ctrl.torque(name, True)
-                self.ctrl.set_angle(name, angle, speed=0, acceleration=0, torque_limit=torque_limit)
+                # 高频环只写目标位置，避免串口堵死导致终端假死。
+                self.ctrl.set_goal_only(name, angle)
             except Exception as exc:
                 print(f"舵机 ID {mid} 写入失败: {exc}", flush=True)
 
-    def release(self) -> None:
+    def read_degrees(self) -> dict[int, float]:
+        """读相对角（度），与 write_degrees 同一约定。"""
+        out: dict[int, float] = {}
+        if not self.ok:
+            return out
+        for mid in self.ids:
+            name = self.name_of[mid]
+            cfg = self.ctrl.configs[name]
+            try:
+                abs_deg = self.ctrl.read_angle(name)
+                if mid == 15:
+                    out[mid] = max(0.0, abs_deg - cfg.center_deg)
+                else:
+                    out[mid] = abs_deg - 180.0
+            except Exception:
+                pass
+        return out
+
+    def set_passive(self) -> None:
+        """卸力矩，方便示教时用手掰 yaw/roll/嘴。"""
         if not self.ok:
             return
+        self._armed = False
         for name in list(self.ctrl.configs):
             try:
                 self.ctrl.torque(name, False)
             except Exception:
                 pass
+
+    def release(self) -> None:
+        if not self.ok:
+            return
+        self.set_passive()
         try:
             self.bus.close()
         except Exception:
@@ -490,33 +573,26 @@ class ServoTwin:
 
 
 def open_servos(ids: list[int], cfg: dict) -> ServoTwin | None:
-    want = [mid for mid in ids if mid in SERVO_IDS]
-    if not want:
-        return None
+    want = [mid for mid in ids if mid in SERVO_IDS] or list(SERVO_IDS)
     try:
         twin = ServoTwin(want, cfg.get("neck") or {})
     except Exception as exc:
-        print(f"串口舵机未打开（{exc}）。13–15 本趟不播。")
+        print(f"串口舵机未打开（{exc}）。13–15 本趟跳过。")
         return None
     return twin if twin.ok else None
 
 
-def _poll_one_deg(bus, mid: int) -> float | None:
-    """读一台反馈角（度）；失败返回 None。"""
-    motor = bus.motors[mid]
+def _refresh_feedback(bus, can_ids: list[int], fresh: dict[int, tuple[float, float]]) -> None:
+    """批量查状态，更新反馈缓存。避免单台轮询 + flush 把回包冲掉。"""
     try:
-        bus.can.flush_rx(8)
-        motor.state.t_pos = 0.0
-        bus.read_status(mid)
-        bus.collect(timeout=0.02)
-        if not _position_fresh(motor, max_age_s=0.3):
-            bus.read_voltage(mid)
-            bus.collect(timeout=0.02)
-        if _position_fresh(motor, max_age_s=0.3):
-            return motor.state.position / DEG
+        bus.poll_status(can_ids, timeout=0.05)
     except OSError:
-        return None
-    return None
+        return
+    now = time.monotonic()
+    for mid in can_ids:
+        motor = bus.motors[mid]
+        if _position_fresh(motor, max_age_s=0.6):
+            fresh[mid] = (now, motor.state.position / DEG)
 
 
 def wait_keyframe(
@@ -539,8 +615,8 @@ def wait_keyframe(
     t0 = time.monotonic()
     last_print = 0.0
     fresh: dict[int, tuple[float, float]] = {}
-    cursor = 0
     period = 1.0 / PLAY_HZ
+    fresh_max_age = 2.5
     while True:
         key = keys.poll()
         if key in ("q", "Q"):
@@ -552,26 +628,31 @@ def wait_keyframe(
         if not can_ids:
             return "reached"
 
-        mid = can_ids[cursor % len(can_ids)]
-        cursor += 1
-        pos = _poll_one_deg(bus, mid)
-        if pos is not None:
-            fresh[mid] = (time.monotonic(), pos)
+        _refresh_feedback(bus, can_ids, fresh)
 
         far: list[tuple[int, float]] = []
         missing: list[int] = []
         now = time.monotonic()
         for joint_id in can_ids:
             item = fresh.get(joint_id)
-            if item is None or now - item[0] > 1.5:
+            if item is None or now - item[0] > fresh_max_age:
                 missing.append(joint_id)
                 continue
             err = abs(item[1] - target[joint_id])
             if err > tol_deg:
                 far.append((joint_id, err))
 
-        if not missing and not far:
-            return "reached"
+        # 有反馈的都进容差即可；短暂缺反馈不挡到达（避免误报「等反馈」卡死）。
+        if not far and len(fresh) >= max(1, len(can_ids) - 2):
+            if not missing:
+                return "reached"
+            # 仅 1～2 台短暂无新包，且其余已到位 → 视为到达
+            if len(missing) <= 2 and all(
+                joint_id in fresh and abs(fresh[joint_id][1] - target[joint_id]) <= tol_deg
+                for joint_id in can_ids
+                if joint_id not in missing
+            ):
+                return "reached"
 
         if now - t0 >= timeout_s:
             detail = []
@@ -590,12 +671,12 @@ def wait_keyframe(
             last_print = now
             if far or missing:
                 bits = []
-                if missing:
-                    bits.append(f"等反馈 {missing}")
                 if far:
                     bits.append(
                         " ".join(f"{jid}:{err:.1f}°" for jid, err in sorted(far)[:4])
                     )
+                if missing:
+                    bits.append(f"反馈旧 {missing}")
                 tag = f"{label} " if label else ""
                 print(f"等待到位 {tag}±{tol_deg}°  {'; '.join(bits)}", flush=True)
 
@@ -620,12 +701,19 @@ def playback(
     # 孪生 CSV 是 URDF 弧度 → 乘符号变成电机度后再插值。
     frames_deg = [sim_rad_to_motor_deg(frame, track_ids) for frame in frames]
     n_frames = len(frames_deg)
+    # 时间轴：优先用 CSV t_s；否则按 FRAME_HZ 均匀排布。
+    if len(times) == n_frames and n_frames > 1:
+        play_times = list(times)
+    else:
+        play_times = [i / FRAME_HZ for i in range(n_frames)]
+    duration = play_times[-1] if play_times else 0.0
     print(
         "轨迹已按仿真→电机符号转换；drive 待机姿态仍用 pose_config 电机角。",
         flush=True,
     )
     print(
-        f"播放按关键帧推进：CAN 关节到位 ±{KEYFRAME_TOL_DEG}° 后再进下一帧（共 {n_frames} 帧）。",
+        f"动作按 {FRAME_HZ:.0f} Hz 时序播放（{n_frames} 帧，时长 {duration:.2f}s）；"
+        f"控制环 {PLAY_HZ:.0f} Hz。",
         flush=True,
     )
     for mid in can_ids:
@@ -647,9 +735,10 @@ def playback(
         return hold
 
     period = 1.0 / PLAY_HZ
-    # idle：drive 待机；playing / paused：按关键帧索引推进。
+    # idle：drive 待机；playing / paused：按 CSV 时间轴 50Hz 采样。
     state = "idle"
-    frame_i = 0
+    progress = 0.0
+    seg_t0 = time.monotonic()
     print(
         f"已在 {IDLE_POSE} 待机。空格开始播放，播放中空格暂停/继续，q 先 unload 再卸力。",
         flush=True,
@@ -679,6 +768,7 @@ def playback(
                 if not ok:
                     print("取消过渡，改为卸力流程。", flush=True)
                     return hold
+                # 起点快速确认，超时不堵整段播放。
                 result = wait_keyframe(
                     bus,
                     can_ids,
@@ -686,28 +776,28 @@ def playback(
                     torque,
                     keys,
                     servos,
+                    timeout_s=KEYFRAME_TIMEOUT_S,
                     label="起点",
                 )
                 hold = dict(frames_deg[0])
                 if result == "quit":
                     return hold
-                if result == "pause":
-                    state = "paused"
-                    frame_i = 0
-                    print("暂停在起点", flush=True)
-                    continue
                 state = "playing"
-                frame_i = 1  # 起点已确认到位
-                print("播放（关键帧到位制）", flush=True)
+                progress = 0.0
+                seg_t0 = time.monotonic()
+                print(f"播放 {FRAME_HZ:.0f} Hz", flush=True)
             elif state == "playing":
+                progress = min(duration, time.monotonic() - seg_t0)
                 state = "paused"
-                print(f"暂停 @ 帧 {frame_i + 1}/{n_frames}", flush=True)
+                print(f"暂停 @ {progress:.2f}s / {duration:.2f}s", flush=True)
             elif state == "paused":
                 state = "playing"
-                print(f"继续 @ 帧 {frame_i + 1}/{n_frames}", flush=True)
+                seg_t0 = time.monotonic() - progress
+                print(f"继续 @ {progress:.2f}s", flush=True)
 
         if state == "playing":
-            if frame_i >= n_frames:
+            elapsed = time.monotonic() - seg_t0
+            if elapsed >= duration:
                 hold = dict(frames_deg[-1])
                 print(f"播完。{approach_s:.0f} 秒回 {IDLE_POSE} 待机。", flush=True)
                 ok, hold = blend_deg(
@@ -726,40 +816,10 @@ def playback(
                     print("取消回 drive，改为卸力流程。", flush=True)
                     return hold
                 state = "idle"
-                frame_i = 0
+                progress = 0.0
                 print(f"已在 {IDLE_POSE} 待机。空格再播，q 退出。", flush=True)
-                continue
-
-            hold = dict(frames_deg[frame_i])
-            # 与上一帧几乎相同则跳过等待，避免静止段卡顿。
-            if frame_i > 0:
-                prev = frames_deg[frame_i - 1]
-                max_d = max(abs(hold[mid] - prev[mid]) for mid in can_ids) if can_ids else 0.0
-                if max_d <= KEYFRAME_TOL_DEG:
-                    issue(bus, can_ids, hold, torque, PLAY_VEL, servos)
-                    frame_i += 1
-                    continue
-
-            result = wait_keyframe(
-                bus,
-                can_ids,
-                hold,
-                torque,
-                keys,
-                servos,
-                label=f"{frame_i + 1}/{n_frames}",
-            )
-            if result == "quit":
-                return hold
-            if result == "pause":
-                state = "paused"
-                print(f"暂停 @ 帧 {frame_i + 1}/{n_frames}", flush=True)
-                continue
-            # reached 或 timeout：推进
-            frame_i += 1
-            if frame_i % 25 == 0 or frame_i >= n_frames:
-                print(f"关键帧 {min(frame_i, n_frames)}/{n_frames}", flush=True)
-            continue
+            else:
+                hold = sample_at(play_times, frames_deg, track_ids, elapsed)
 
         issue(bus, can_ids, hold, torque, PLAY_VEL, servos)
         time.sleep(period)
@@ -878,6 +938,396 @@ def clip_stems() -> list[str]:
     return sorted(p.stem for p in CSV_DIR.glob("*.csv"))
 
 
+def motor_deg_to_sim_rad(mid: int, deg: float) -> float:
+    """电机度 → 孪生 URDF 弧度（与 sim_rad_to_motor_deg 互逆）。"""
+    sign = SIM_TO_MOTOR_SIGN.get(mid, 1.0)
+    return sign * deg * DEG
+
+
+def sample_motor_deg(bus, ids: list[int], last: dict[int, float]) -> dict[int, float]:
+    """读 CAN 反馈角（度）；无新包时沿用上次。"""
+    bus.poll_status(ids, timeout=0.02)
+    out = dict(last)
+    for mid in ids:
+        motor = bus.motors[mid]
+        if _position_fresh(motor, max_age_s=0.5):
+            out[mid] = motor.state.position / DEG
+        elif mid not in out:
+            out[mid] = motor.state.position / DEG
+    return out
+
+
+def resample_uniform(
+    frames: list[dict[int, float]], stamps: list[float]
+) -> list[dict[int, float]]:
+    """按真实采样时刻线性插值，重排成严格 FRAME_HZ 等间隔，保证回放速度与录制一致。"""
+    if len(frames) < 2 or len(stamps) != len(frames):
+        return frames
+    t0 = stamps[0]
+    ts = [t - t0 for t in stamps]
+    duration = ts[-1]
+    if duration <= 0:
+        return frames
+    n_out = int(duration * FRAME_HZ) + 1
+    ids = sorted({mid for frame in frames for mid in frame})
+    out: list[dict[int, float]] = []
+    j = 0
+    for i in range(n_out):
+        t = i / FRAME_HZ
+        while j + 1 < len(ts) - 1 and ts[j + 1] < t:
+            j += 1
+        a, b = frames[j], frames[j + 1]
+        span = ts[j + 1] - ts[j]
+        u = 0.0 if span <= 1e-9 else min(1.0, max(0.0, (t - ts[j]) / span))
+        out.append(
+            {
+                mid: a.get(mid, b.get(mid, 0.0)) * (1.0 - u) + b.get(mid, a.get(mid, 0.0)) * u
+                for mid in ids
+            }
+        )
+    return out
+
+
+def save_twin_clip(name: str, frames_motor_deg: list[dict[int, float]]) -> Path:
+    """保存为孪生 CSV，格式对齐 moveHead50hz_joints.csv。"""
+    if not NAME_OK.match(name):
+        raise ValueError("名字只能用字母、数字、下划线、减号或中文")
+    CSV_DIR.mkdir(parents=True, exist_ok=True)
+    path = CSV_DIR / f"{name}.csv"
+    if path.exists():
+        raise FileExistsError(path)
+    with path.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(TWIN_CSV_HEADER)
+        for i, frame in enumerate(frames_motor_deg):
+            # 50 Hz：0, 0.02, 0.04…（与参考 CSV 相同）
+            row = [fmt_twin_num(i / FRAME_HZ)]
+            for mid in RECORD_IDS:
+                deg = float(frame.get(mid, 0.0))
+                row.append(fmt_twin_num(motor_deg_to_sim_rad(mid, deg)))
+            writer.writerow(row)
+    return path
+
+
+def record_summary(frames: list[dict[int, float]], ids: list[int]) -> None:
+    if not frames:
+        print("还没有记录。")
+        return
+    print(f"共 {len(frames)} 帧，{len(frames) / FRAME_HZ:.2f} s，{FRAME_HZ:.0f} Hz")
+    print(f"{'ID':>4}  {'起点':>8}  {'终点':>8}  {'最小':>8}  {'最大':>8}")
+    for mid in ids:
+        col = [frame[mid] for frame in frames if mid in frame]
+        if not col:
+            continue
+        print(
+            f"{mid:4d}  {col[0]:+7.2f}°  {col[-1]:+7.2f}°  "
+            f"{min(col):+7.2f}°  {max(col):+7.2f}°"
+        )
+
+
+def check_recorded(
+    bus,
+    cfg: dict,
+    can_ids: list[int],
+    frames_motor_deg: list[dict[int, float]],
+    keys: Keys,
+    servos: "ServoTwin | None",
+) -> dict[int, float] | None:
+    """用电机度直接检查回放（不经符号），50 Hz 时序；含 13–15。"""
+    if not frames_motor_deg:
+        print("还没有记录。")
+        return None
+    torque = abs(float(cfg.get("torque_nm", 2.0)))
+    approach_s = max(0.5, float(cfg.get("transition_s", 3.0)))
+    ids = list(can_ids)
+    servo_ids = [mid for mid in SERVO_IDS if mid in frames_motor_deg[0]]
+    track_ids = ids + servo_ids
+    times = [i / FRAME_HZ for i in range(len(frames_motor_deg))]
+    duration = times[-1]
+    for mid in ids:
+        bus.enable(mid)
+        bus.set_torque_limit(mid, torque)
+    origin = sample_motor_deg(bus, ids, frames_motor_deg[0])
+    if servos is not None:
+        origin.update(servos.read_degrees())
+    for mid in track_ids:
+        origin.setdefault(mid, frames_motor_deg[0].get(mid, 0.0))
+    print(f"{approach_s:.0f} 秒走到记录起点。空格开始/暂停，q 结束检查。", flush=True)
+    ok, hold = blend_deg(
+        bus,
+        ids,
+        origin,
+        frames_motor_deg[0],
+        track_ids,
+        approach_s,
+        torque,
+        PLAY_VEL,
+        keys,
+        servos,
+    )
+    if not ok:
+        print("检查已取消。", flush=True)
+        return hold
+    playing = False
+    finished = False
+    progress = 0.0
+    seg_t0 = time.monotonic()
+    period = 1.0 / PLAY_HZ
+    print("已到起点。空格播放；播完自动结束检查。q 立刻退出检查。", flush=True)
+    while True:
+        key = keys.poll()
+        if key in ("q", "Q"):
+            print("检查结束。按 n 保存，否则退出会丢失。", flush=True)
+            return hold
+        if key == " ":
+            if finished:
+                # 已播完再按空格：重新从起点检查一轮
+                finished = False
+                origin = sample_motor_deg(bus, ids, hold)
+                if servos is not None:
+                    origin.update(servos.read_degrees())
+                for mid in track_ids:
+                    origin.setdefault(mid, hold.get(mid, frames_motor_deg[0].get(mid, 0.0)))
+                ok, hold = blend_deg(
+                    bus,
+                    ids,
+                    origin,
+                    frames_motor_deg[0],
+                    track_ids,
+                    approach_s,
+                    torque,
+                    PLAY_VEL,
+                    keys,
+                    servos,
+                )
+                if not ok:
+                    print("检查结束。按 n 保存，否则退出会丢失。", flush=True)
+                    return hold
+                progress = 0.0
+            playing = not playing
+            if playing:
+                seg_t0 = time.monotonic() - progress
+            else:
+                progress = min(duration, time.monotonic() - seg_t0)
+            print("播放" if playing else "暂停", flush=True)
+        if playing:
+            elapsed = time.monotonic() - seg_t0
+            if elapsed >= duration:
+                hold = dict(frames_motor_deg[-1])
+                issue(bus, ids, hold, torque, PLAY_VEL, servos)
+                print("播完。检查结束，回到记录菜单。请按 n 保存！", flush=True)
+                return hold
+            hold = sample_at(times, frames_motor_deg, track_ids, elapsed)
+        issue(bus, ids, hold, torque, PLAY_VEL, servos)
+        time.sleep(period)
+
+
+def record_session() -> int:
+    """示教记录：阻尼跟人掰，50 Hz 采样（含 13–15 舵机），存孪生 CSV。"""
+    cfg = load_config(CONFIG)
+    # 扫 1–12（含轮，便于写满 CSV）；13–15 走串口舵机。
+    scan_cfg = dict(cfg)
+    scan_cfg["start_id"] = 1
+    scan_cfg["end_id"] = 12
+    scan_cfg["skip_ids"] = []
+    bus, online = _open_bus_with_can_retry(scan_cfg)
+    can_ids = [mid for mid in range(1, 13) if mid in online]
+    body_ids = [mid for mid in can_ids if mid not in WHEEL_IDS]
+    if not body_ids:
+        bus.close()
+        raise SystemExit("没有在线身体关节，无法记录。")
+    servos = open_servos(list(SERVO_IDS), cfg)
+    if servos is None:
+        print("警告：13–15 舵机未打开，记录里将写 0。", flush=True)
+    else:
+        servos.set_passive()
+        print("13–15 舵机已开：记录时卸力可读角，停止后位置保持。", flush=True)
+    damp_nm = float(cfg.get("damping_torque_nm", DAMP_NM))
+    hold_nm = abs(float(cfg.get("torque_nm", 2.0)))
+    keys = Keys()
+    frames: list[dict[int, float]] = []
+    recording = False
+    holding = False
+    next_sample = time.monotonic()
+    hold: dict[int, float] = {}
+    follow: dict[int, float] = {mid: 0.0 for mid in list(can_ids) + list(SERVO_IDS)}
+    summary_ids = body_ids + [mid for mid in SERVO_IDS if servos is not None]
+    saved_len = 0
+    next_servo_hold = 0.0
+    next_free_release = 0.0
+    stamps: list[float] = []
+    last_report = 0.0
+    print("孪生示教记录。进入后关节卸力待机。")
+    print(f"  采样 {FRAME_HZ:.0f} Hz，保存到 {CSV_DIR}")
+    print("  r  开始记录（腿/头全部卸力无阻尼，跟人掰）/ 停止并位置保持")
+    print("  c  检查回放（播完自动回菜单；q 立刻退出检查）")
+    print("  n  命名并保存为孪生 CSV（必须按，否则不落盘）")
+    print("  q  先 unload 再卸力退出")
+    try:
+        while True:
+            key = keys.poll()
+            if key in ("q", "Q"):
+                if frames and len(frames) != saved_len:
+                    print(
+                        f"还有 {len(frames)} 帧未保存。2 秒内按 n 去保存，或再按 q 丢弃退出。",
+                        flush=True,
+                    )
+                    t_confirm = time.monotonic() + 2.0
+                    decided = ""
+                    while time.monotonic() < t_confirm:
+                        k2 = keys.poll()
+                        if k2 in ("q", "Q"):
+                            decided = "quit"
+                            break
+                        if k2 in ("n", "N"):
+                            decided = "save"
+                            break
+                        time.sleep(0.02)
+                    if decided == "save":
+                        key = "n"
+                    elif decided == "quit":
+                        break
+                    else:
+                        print("已取消退出，请按 n 保存或再按 q。", flush=True)
+                        continue
+                else:
+                    break
+            if key in ("r", "R"):
+                recording = not recording
+                if recording:
+                    holding = False
+                    frames = []
+                    stamps = []
+                    last_report = time.monotonic()
+                    follow = sample_motor_deg(bus, can_ids, follow)
+                    if servos is not None:
+                        servos.set_passive()
+                        follow.update(servos.read_degrees())
+                    # 无阻尼：腿关节三相断开，纯手动跟人掰，只读反馈角。
+                    for mid in body_ids:
+                        bus.disable(mid)
+                    next_free_release = time.monotonic() + 1.0
+                    next_sample = time.monotonic()
+                    print(
+                        "开始记录，腿关节无阻尼（已卸力）；舵机卸力可掰。再按 r 停止。",
+                        flush=True,
+                    )
+                else:
+                    holding = True
+                    if frames:
+                        hold = dict(frames[-1])
+                    elif follow:
+                        hold = dict(follow)
+                    for mid in body_ids:
+                        bus.enable(mid)
+                        bus.set_torque_limit(mid, hold_nm)
+                    if servos is not None:
+                        servos.write_degrees({mid: hold[mid] for mid in servos.ids if mid in hold})
+                    raw_n = len(frames)
+                    real_s = stamps[-1] - stamps[0] if len(stamps) > 1 else 0.0
+                    if raw_n > 1 and real_s > 0:
+                        print(
+                            f"实际采样 {raw_n} 帧 / {real_s:.2f} s ≈ {raw_n / real_s:.1f} Hz，"
+                            f"按真实时间插值重排为 {FRAME_HZ:.0f} Hz。",
+                            flush=True,
+                        )
+                        frames = resample_uniform(frames, stamps)
+                        stamps = []
+                    print(
+                        f"停止。{len(frames)} 帧，{len(frames) / FRAME_HZ:.2f} s。"
+                        f"位置保持，力矩 {hold_nm:.2f} Nm。",
+                        flush=True,
+                    )
+                    record_summary(frames, summary_ids)
+                    print("⚠ 尚未落盘。请按 n 命名保存，直接 q 会丢失本次记录。", flush=True)
+            elif key in ("c", "C"):
+                if recording:
+                    print("正在记录，先按 r 停止再检查。", flush=True)
+                elif not frames:
+                    print("没有可检查的记录。先按 r 录一段。", flush=True)
+                else:
+                    record_summary(frames, summary_ids)
+                    stayed = check_recorded(bus, cfg, body_ids, frames, keys, servos)
+                    if stayed:
+                        hold = stayed
+                        holding = True
+                    for mid in body_ids:
+                        bus.set_torque_limit(mid, hold_nm)
+                    print("已回记录菜单：n 保存 / r 重录 / q 退出。", flush=True)
+            if key in ("n", "N"):
+                if recording:
+                    print("正在记录，先按 r 停止再保存。", flush=True)
+                elif not frames:
+                    print("没有可保存的记录。")
+                else:
+                    keys.close()
+                    try:
+                        name = input("名字（将写入 csv_file/<名>.csv）: ").strip()
+                    finally:
+                        keys = Keys()
+                    if not name:
+                        print("已取消保存，内存里记录还在。")
+                    else:
+                        try:
+                            path = save_twin_clip(name, frames)
+                        except (FileExistsError, ValueError) as exc:
+                            print(f"保存失败: {exc}")
+                        else:
+                            print(f"已保存 {path}（URDF 弧度，可用 play 播放）")
+                            saved_len = len(frames)
+            now = time.monotonic()
+            if recording:
+                if now >= next_sample:
+                    measured = sample_motor_deg(bus, can_ids, follow)
+                    if servos is not None:
+                        measured.update(servos.read_degrees())
+                    for mid in SERVO_IDS:
+                        measured.setdefault(mid, follow.get(mid, 0.0))
+                    follow = {mid: measured.get(mid, 0.0) for mid in list(can_ids) + list(SERVO_IDS)}
+                    frames.append(dict(measured))
+                    stamps.append(now)
+                    if now - last_report >= 1.0:
+                        last_report = now
+                        print(f"  记录中 {now - stamps[0]:.0f} s", flush=True)
+                    next_sample += 1.0 / FRAME_HZ
+                    if next_sample < now:
+                        next_sample = now
+                # 腿、舵机均卸力，只读角；每秒补发一次 stop，防止偶发丢帧又出力。
+                if now >= next_free_release:
+                    for mid in body_ids:
+                        bus.disable(mid)
+                    next_free_release = now + 1.0
+            elif holding and hold:
+                cmd = {mid: hold[mid] for mid in body_ids if mid in hold}
+                command_position(bus, body_ids, cmd, hold_nm, vel_limit=PLAY_VEL, strict=False)
+                # 舵机保持降到 20 Hz，避免串口占满导致按键无响应。
+                if servos is not None and now >= next_servo_hold:
+                    servos.write_degrees({mid: hold[mid] for mid in servos.ids if mid in hold})
+                    next_servo_hold = now + 0.05
+            time.sleep(0.005)
+    finally:
+        keys.close()
+        try:
+            if body_ids:
+                if not hold:
+                    hold = sample_motor_deg(bus, body_ids, follow)
+                    if servos is not None:
+                        hold.update(servos.read_degrees())
+                safe_release(bus, cfg, body_ids, hold, hold_nm, servos, None)
+                servos = None
+        except Exception as exc:
+            print(f"卸力流程异常: {exc}", flush=True)
+            for mid in online:
+                try:
+                    bus.disable(mid)
+                except OSError:
+                    pass
+            if servos is not None:
+                servos.release()
+        bus.close()
+    return 0
+
+
 def bash_completion_script() -> str:
     """供 eval \"$(python3 play.py completion)\"：注册 play-twin 命令与 Tab 补全。"""
     play_py = str((HERE / "play.py").resolve())
@@ -891,7 +1341,7 @@ _play_twin_complete() {{
   COMPREPLY=()
   cur="${{COMP_WORDS[COMP_CWORD]}}"
   if (( COMP_CWORD == 1 )); then
-    COMPREPLY=( $(compgen -W "list play completion" -- "$cur") )
+    COMPREPLY=( $(compgen -W "list play record completion" -- "$cur") )
     return 0
   fi
   cmd="${{COMP_WORDS[1]}}"
@@ -935,17 +1385,20 @@ def install_bash_completion() -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="数字孪生关节序列播放（忽略 1/6 号轮子）")
+    parser = argparse.ArgumentParser(description="数字孪生关节序列播放/记录（忽略 1/6 号轮子输出）")
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("list", help="列出 csv_file 下的轨迹")
     play = sub.add_parser("play", help="播放轨迹")
     play.add_argument("clip", help="文件名、stem，或相对/绝对路径")
     play.add_argument("--dry-run", action="store_true", help="只解析 CSV，不连电机")
+    sub.add_parser("record", help="示教记录 50 Hz，保存孪生 CSV 到 csv_file")
     comp = sub.add_parser("completion", help="输出 bash Tab 补全脚本（可 eval）")
     comp.add_argument("--install", action="store_true", help="写入 ~/.bashrc")
     args = parser.parse_args(argv)
     if args.cmd == "list":
         return list_clips()
+    if args.cmd == "record":
+        return record_session()
     if args.cmd == "completion":
         if args.install:
             return install_bash_completion()

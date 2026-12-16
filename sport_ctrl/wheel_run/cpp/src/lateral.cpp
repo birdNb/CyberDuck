@@ -10,8 +10,8 @@
 namespace wheel {
 namespace {
 
-constexpr int kDims[] = {225, 512, 256, 128, 10};
-constexpr size_t kWeights = 450 + 512 * 226 + 256 * 513 + 128 * 257 + 10 * 129;
+constexpr int kDims[] = {59, 512, 256, 128, 10};
+constexpr size_t kWeights = 59 * 2 + 512 * 59 + 512 + 256 * 512 + 256 + 128 * 256 + 128 + 10 * 128 + 10;
 
 bool finite(float x) { return std::isfinite(x); }
 
@@ -19,20 +19,22 @@ bool finite(float x) { return std::isfinite(x); }
 
 void LateralMotion::reset(const std::array<float, 8>& measured) {
     start = leg = measured;
+    wheel = {};
     authority = 0.f;
 }
 
-LateralAction LateralMotion::step(const LateralAction& requested, uint64_t elapsed_ns) {
+void LateralMotion::step(const LateralAction& requested, uint64_t elapsed_ns) {
     constexpr float dt = static_cast<float>(kLateralFrameNs) * 1e-9f;
     authority = smootherstep(static_cast<float>(elapsed_ns) / static_cast<float>(kLateralBlendNs));
-    LateralAction applied{};
     for (int i = 0; i < 8; ++i) {
         const float target = pose_angle(start[i], lateral_leg_target(i, requested[i]), authority);
         leg[i] = ramp(leg[i], target, kLateralLegSpeed, dt);
-        applied[i] = std::clamp(lateral_leg_observation(i, leg[i]) / kLateralScale[i], -1.f, 1.f);
     }
-    // 策略继续推理两路踝动作便于对照，但下发与历史回填都为零。
-    return applied;
+    for (int i = 0; i < 2; ++i) {
+        const float target = authority * lateral_wheel_motor(i, requested[8 + i]);
+        const bool reversing = wheel[i] * target < 0.f;
+        wheel[i] = ramp(wheel[i], reversing ? 0.f : target, kLateralWheelAccel, dt);
+    }
 }
 
 LateralAccelEvent LateralAccelGuard::step(float magnitude, uint64_t now) {
@@ -79,11 +81,11 @@ bool LateralActor::load(const std::string& path) {
     reset();
     std::ifstream in(path, std::ios::binary);
     char magic[4]{};
-    if (!in.read(magic, sizeof(magic)) || std::string(magic, sizeof(magic)) != "LAT1") return false;
+    if (!in.read(magic, sizeof(magic)) || std::string(magic, sizeof(magic)) != "STS1") return false;
     std::vector<float> data(kWeights);
     if (!in.read(reinterpret_cast<char*>(data.data()), data.size() * sizeof(float)) ||
         in.peek() != std::char_traits<char>::eof() || !std::all_of(data.begin(), data.end(), finite) ||
-        std::any_of(data.begin() + 225, data.begin() + 450, [](float std) { return std < 0.f; }))
+        std::any_of(data.begin() + 59, data.begin() + 118, [](float denom) { return denom <= 0.f; }))
         return false;
     weights_.swap(data);
     return true;
@@ -93,8 +95,8 @@ bool LateralActor::infer(const LateralObs& obs, LateralAction& action) const {
     if (!ready() || !std::all_of(obs.begin(), obs.end(), finite)) return false;
     std::array<float, 512> first, second;
     const float* p = weights_.data();
-    for (int i = 0; i < 225; ++i) first[i] = (obs[i] - p[i]) / (p[225 + i] + .01f);
-    p += 450;
+    for (int i = 0; i < 59; ++i) first[i] = (obs[i] - p[i]) / p[59 + i];
+    p += 118;
     float* src = first.data();
     float* dst = second.data();
     for (int layer = 0; layer < 4; ++layer) {
@@ -114,40 +116,28 @@ bool LateralActor::infer(const LateralObs& obs, LateralAction& action) const {
     return true;
 }
 
-LateralObs LateralActor::observe(const LateralSense& sense, float command_y) {
-    std::array<float, 45> frame{};
-    std::copy(sense.gyro.begin(), sense.gyro.end(), frame.begin());
-    std::copy(sense.gravity.begin(), sense.gravity.end(), frame.begin() + 3);
-    std::copy(sense.relative_pos.begin(), sense.relative_pos.end(), frame.begin() + 6);
-    std::copy(sense.joint_vel.begin(), sense.joint_vel.end(), frame.begin() + 18);
-    std::copy(previous_.begin(), previous_.end(), frame.begin() + 32);
-    frame[43] = command_y;
-    // MJLab 先对每个观测项展开旧→新的五帧，再拼接不同项。首帧填满历史。
-    if (!count_) history_.fill(frame);
-    else {
-        std::move(history_.begin() + 1, history_.end(), history_.begin());
-        history_.back() = frame;
-    }
-    count_ = 1;
+LateralObs LateralActor::observe(const LateralSense& sense, float command_y) const {
     LateralObs obs{};
-    int start = 0, dest = 0;
-    for (const int width : {3, 3, 12, 14, 10, 3}) {
-        for (const auto& past : history_) {
-            std::copy_n(past.begin() + start, width, obs.begin() + dest);
-            dest += width;
-        }
-        start += width;
-    }
+    std::copy(sense.gyro.begin(), sense.gyro.end(), obs.begin());
+    std::copy(sense.gravity.begin(), sense.gravity.end(), obs.begin() + 3);
+    std::copy(sense.relative_pos.begin(), sense.relative_pos.end(), obs.begin() + 6);
+    std::copy(sense.joint_vel.begin(), sense.joint_vel.end(), obs.begin() + 18);
+    // 契约的 14 维历史：[左腿 4，头颈补零 4，右腿 4，左轮，右轮]。
+    std::copy_n(previous_.begin(), 4, obs.begin() + 32);
+    std::copy_n(previous_.begin() + 4, 4, obs.begin() + 40);
+    obs[44] = previous_[8];
+    obs[45] = previous_[9];
+    obs[47] = std::clamp(command_y, -kLateralSpeed, kLateralSpeed);
+    obs[57] = std::sin(phase_);
+    obs[58] = std::cos(phase_);
     return obs;
 }
 
 bool LateralActor::step(const LateralSense& sense, float command_y, LateralAction& action) {
     if (!infer(observe(sense, command_y), action)) return false;
-    for (int i = 0; i < 10; ++i) {
-        const float limit = i < 8 ? 1.f : 2.f;
-        action[i] = std::clamp(action[i], -limit, limit);
-    }
     previous_ = action;
+    constexpr float kTurn = 2.f * 3.14159265f * static_cast<float>(kLateralFrameNs) * 1e-9f;
+    phase_ = std::fmod(phase_ + kTurn, 2.f * 3.14159265f);
     return true;
 }
 
@@ -188,21 +178,27 @@ int lateral_self_test(const std::string& path) {
           !lateral_policy_allowed(true, false, false, false) &&
           !lateral_policy_allowed(true, true, true, false) &&
           !lateral_policy_allowed(true, true, false, true), "轮腿共用策略许可，退出时禁止非零轮速");
-    check(lateral_tilt_allowed(-.936f, .351f, true) && !lateral_tilt_allowed(-.936f, .351f, false) &&
-          lateral_tilt_allowed(-.5f, .866f, true) && !lateral_tilt_allowed(-.49f, .872f, true) &&
-          !lateral_tilt_allowed(NAN, .2f, true), "运行采用训练 60° 倾角阈值，进出仍需较直立");
-    constexpr std::array<float, 8> motor_home{0, 0, -.49f, -.444f, 0, 0, .49f, .444f};
+    check(lateral_tilt_allowed(-.936f, .34f, true) && !lateral_tilt_allowed(-.936f, .36f, false) &&
+          lateral_tilt_allowed(-.8661f, .5f, true) && !lateral_tilt_allowed(-.85f, .4f, true) &&
+          !lateral_tilt_allowed(NAN, .2f, true), "运行采用契约 30° 倾角阈值，进出仍需较直立");
+    constexpr std::array<float, 8> motor_home{0, 0, 1.134464f, 1.151917f, 0, 0, -1.134464f, -1.151917f};
     for (int i = 0; i < 8; ++i) {
-        const auto goal = lateral_leg_target(i, 1.f);
-        check(lateral_leg_target(i, 0.f) == motor_home[i] && lateral_leg_target(i, 9.f) == goal &&
-              lateral_leg_observation(i, motor_home[i]) == 0.f &&
-              std::fabs(lateral_leg_observation(i, goal) - kLateralScale[i]) < 1e-6f,
-              "腿目标和观测共用训练零位、动作缩放和实机镜像");
+        const int entity = kLateralLegEntity[i];
+        const float goal = lateral_leg_target(i, .2f);
+        const float relative = goal * kLateralSign[entity] - kLateralHome[entity];
+        check(std::fabs(lateral_leg_target(i, 0.f) - motor_home[i]) < 1e-5f &&
+              std::fabs(relative - .1f) < 1e-5f &&
+              std::fabs(lateral_leg_target(i, 9.f)) <= kLateralLegLimit[i] + 1e-5f,
+              "腿目标使用新 HOME、0.5 缩放、限位和实机镜像");
     }
-    check(kLateralId[12] == 1 && kLateralId[13] == 6 &&
-          lateral_wheel_request(0, .5f) == -5.f && lateral_wheel_request(1, .5f) == 5.f &&
-          lateral_wheel_request(0, -3.f) == 20.f && lateral_wheel_request(1, -3.f) == -20.f,
-          "日志中的双轮模型请求使用训练缩放和 CAN 1/6 方向");
+    check(kLateralId[kLateralNeck] == 12 &&
+              std::fabs(lateral_fixed_motor(kLateralNeck) - 1.521229f) < 1e-5f &&
+              std::fabs(lateral_fixed_motor(kLateralHeadPitch) - 1.451416f) < 1e-5f,
+          "12 号脖子反向后默认位为正角度，11 号头俯仰保持原方向");
+    check(kLateralId[kLateralLeftWheel] == 6 && kLateralId[kLateralRightWheel] == 1 &&
+          lateral_wheel_motor(0, .5f) == 10.f && lateral_wheel_motor(1, .5f) == -10.f &&
+          lateral_wheel_motor(0, 3.f) == 10.f && lateral_wheel_motor(1, -3.f) == 10.f,
+          "双轮按 20 倍缩放、±10 rad/s 和 CAN 6/1 方向下发");
     LateralAccelGuard guard;
     constexpr uint64_t ms = 1000000;
     auto accel_at = [&](float a, uint64_t t) { return guard.step(a, t * ms); };
@@ -222,23 +218,24 @@ int lateral_self_test(const std::string& path) {
     motion.reset(measured);
     LateralAction kick{};
     kick[1] = 1.f;
-    kick[8] = -1.697f;  // 旧版实机首帧 CAN 1 +16.97 / CAN 6 -6.88 rad/s。
-    kick[9] = -.688f;
-    const auto initial = motion.step(kick, 0);
-    check(motion.leg == measured && initial[8] == 0.f && initial[9] == 0.f,
-          "从实测关节角与零轮速无跳变接管");
-    const auto first_applied = motion.step(kick, kLateralFrameNs);
-    check(std::fabs(motion.leg[1] - measured[1]) < .001f && first_applied[8] == 0.f && first_applied[9] == 0.f,
-          "重放实机首帧时保留腿部渐入，屏蔽非零轮速");
-    bool wheels_masked = true;
-    for (uint64_t t = 2 * kLateralFrameNs; t <= 60 * kLateralBlendNs; t += kLateralFrameNs) {
-        const auto applied = motion.step(kick, t);
-        wheels_masked &= applied[8] == 0.f && applied[9] == 0.f;
-        kick[8] = -kick[8];
-        kick[9] = -kick[9];
+    kick[8] = 1.f;
+    kick[9] = -1.f;
+    motion.step(kick, 0);
+    check(motion.leg == measured && motion.wheel[0] == 0.f && motion.wheel[1] == 0.f,
+          "从实测腿角和零轮速无跳变接管");
+    bool wheels_bounded = true;
+    for (uint64_t t = kLateralFrameNs; t <= 2 * kLateralBlendNs; t += kLateralFrameNs) {
+        const auto previous = motion.wheel;
+        motion.step(kick, t);
+        for (int i = 0; i < 2; ++i) {
+            wheels_bounded &= std::fabs(motion.wheel[i]) <= kLateralWheelMax + 1e-3f;
+            wheels_bounded &= std::fabs(motion.wheel[i] - previous[i]) <= kLateralWheelAccel * .02f + 1e-3f;
+        }
     }
-    check(wheels_masked && motion.authority == 1.f && motion.leg[1] == lateral_leg_target(1, 1.f),
-          "渐入完成后照常执行腿部目标，正反向模型轮速始终不执行");
+    check(wheels_bounded && motion.authority == 1.f &&
+              std::fabs(motion.leg[1] - lateral_leg_target(1, 1.f)) < 1e-4f &&
+              std::fabs(motion.wheel[0] - 10.f) < 1e-2f && std::fabs(motion.wheel[1] - 10.f) < 1e-2f,
+          "渐入后执行腿目标，轮速限加速且不超过 ±10 rad/s");
     LateralActor actor;
     LateralSense sense;
     sense.gyro[0] = 1;
@@ -246,41 +243,32 @@ int lateral_self_test(const std::string& path) {
     sense.relative_pos[0] = 2;
     sense.joint_vel[13] = 3;
     auto obs = actor.observe(sense, -.15f);
-    check(obs[0] == 1 && obs[12] == 1 && obs[17] == -1 && obs[30] == 2 && obs[159] == 3 &&
-          obs[160] == 0 && obs[210] == 0 && obs[211] == -.15f && obs[223] == -.15f && obs[224] == 0,
-          "225 维分项展开、首帧回填、左右踝及纯横向命令");
-    sense.gyro[0] = 5;
-    obs = actor.observe(sense, .15f);
-    check(obs[0] == 1 && obs[12] == 5 && obs[220] == -.15f && obs[223] == .15f, "历史从旧到新");
+    check(obs.size() == 59 && obs[0] == 1 && obs[5] == -1 && obs[6] == 2 && obs[31] == 3 &&
+          obs[32] == 0 && obs[47] == -kLateralSpeed && obs[57] == 0 && obs[58] == 1,
+          "59 维观测、指令限幅、零相位时钟和空动作历史");
     if (!path.empty()) {
         check(actor.load(path), "部署权重可加载");
-        LateralAction action_left{}, action_right{};
+        LateralAction action{};
         sense = {};
         sense.gravity[2] = -1.f;
-        auto in_left = actor.observe(sense, .15f);
-        actor.reset();
-        auto in_right = actor.observe(sense, -.15f);
-        check(actor.infer(in_left, action_left) && actor.infer(in_right, action_right) &&
-              action_left != action_right, "同一实机观测下左右命令都能推理且动作不同");
-        // 对 model_5999.pt 直接计算的独立 NumPy 参考（归一化 + ELU，未裁剪）。
-        constexpr LateralAction left_ref{-.4212163f, 85.737900f, -1.1235597f, .6566860f, -.0731552f,
-                                         -77.167870f, .3631587f, -1.9297974f, .1866231f, .5697393f};
-        constexpr LateralAction right_ref{-.3945718f, 46.863083f, -.2862168f, -.4931364f, .3543665f,
-                                          -54.415836f, -.0874163f, .0794758f, -.2520055f, -1.5096793f};
+        obs = actor.observe(sense, .05f);
+        constexpr LateralAction ref{.2318099f, -.0248081f, .2775018f, -.2376950f, -.0338764f,
+                                     -.0733216f, -.0891877f, .1396078f, .2084849f, -.1410386f};
         const auto close = [](const auto& a, const auto& b) {
             return std::equal(a.begin(), a.end(), b.begin(), [](float x, float y) { return std::fabs(x - y) < .002f; });
         };
-        check(close(action_left, left_ref) && close(action_right, right_ref), "C++ 输出与 NumPy 原检查点基准一致");
+        check(actor.infer(obs, action) && close(action, ref), "C++ 输出与 ONNX 首帧基准一致");
         actor.reset();
-        check(actor.step(sense, .15f, action_left) && action_left[1] == 1.f && action_left[5] == -1.f &&
-              actor.observe(sense, .15f)[201] == 1.f, "腿动作按训练裁剪，并回填上拍裁剪值");
-        check(std::fabs(lateral_wheel_request(0, action_left[8]) + 1.866231f) < .02f &&
-              std::fabs(lateral_wheel_request(1, action_left[9]) - 5.697393f) < .02f,
-              "部署模型的两路非零踝动作仍可诊断");
-        actor.remember_applied(first_applied);
-        const auto masked_obs = actor.observe(sense, .15f);
-        check(masked_obs[208] == 0.f && masked_obs[209] == 0.f,
-              "屏蔽后的零轮速动作写入下一策略帧的历史");
+        LateralAction other{};
+        check(actor.step(sense, .05f, action) && actor.infer(actor.observe(sense, -.05f), other) &&
+              action != other && std::fabs(actor.observe(sense, .05f)[32] - action[0]) < 1e-6f &&
+              actor.observe(sense, .05f)[57] > .1f,
+              "腿部原始动作回填，时钟每拍前进");
+        actor.remember_wheels(lateral_wheel_motor(0, action[8]), lateral_wheel_motor(1, action[9]));
+        const auto remembered = actor.observe(sense, .05f);
+        check(std::fabs(remembered[44] - lateral_wheel_action(0, lateral_wheel_motor(0, action[8]))) < 1e-5f &&
+              std::fabs(remembered[45] - lateral_wheel_action(1, lateral_wheel_motor(1, action[9]))) < 1e-5f,
+              "下一拍记录实际下发的轮速，不是零");
     }
     return failed;
 }

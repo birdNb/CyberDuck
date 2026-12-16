@@ -1,0 +1,411 @@
+{
+  "package": "cyberduck_standup_v1",
+  "created": "2026-12-16",
+  "description": "CyberDuck V2 fall-recovery stand-up hybrid policy deployment contract (official 14-D action)",
+  "source": {
+    "recovery_task": "CyberDuckStandUpFlat",
+    "recovery_run": "2026-12-16_05-34-06_mujoco",
+    "recovery_checkpoint": "model_18000.pt",
+    "stand_task": "CyberDuckStandFlat",
+    "stand_checkpoint": "warmstart_stand_s03/model_1499.pt",
+    "sim_backend": "mujoco",
+    "obs_contract": "59 policy / 62 critic (no privileged information in policy obs)",
+    "action_contract": "official 14-D CyberDuck action; head_roll joint target held at HOME 0 during standup"
+  },
+  "onnx": {
+    "file": "policy.onnx",
+    "external_data": "policy.onnx.data",
+    "inputs": [
+      {
+        "name": "obs",
+        "shape": [
+          1,
+          59
+        ],
+        "dtype": "float32"
+      },
+      {
+        "name": "mode",
+        "shape": [
+          1,
+          1
+        ],
+        "dtype": "float32",
+        "note": "0 = recovery policy, 1 = stand policy"
+      },
+      {
+        "name": "streak",
+        "shape": [
+          1,
+          1
+        ],
+        "dtype": "float32",
+        "note": "consecutive upright frames counter"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "actions",
+        "shape": [
+          1,
+          14
+        ],
+        "dtype": "float32"
+      },
+      {
+        "name": "next_mode",
+        "shape": [
+          1,
+          1
+        ],
+        "dtype": "float32"
+      },
+      {
+        "name": "next_streak",
+        "shape": [
+          1,
+          1
+        ],
+        "dtype": "float32"
+      }
+    ],
+    "architecture": "two deterministic MLPs (512-256-128) + obs-gravity tilt gate; observation normalization baked into each actor",
+    "gate": {
+      "tilt_definition": "acos(clamp(-gravity_body_z / ||gravity_body||, -1, 1)) from obs[3:6]",
+      "enter_tilt_rad": 0.25,
+      "enter_streak_frames": 20,
+      "exit_tilt_rad": 0.5,
+      "initial_state": {
+        "mode": 0.0,
+        "streak": 0.0
+      }
+    }
+  },
+  "control": {
+    "policy_hz": 50.0,
+    "dt_s": 0.02,
+    "sim_dt_s": 0.002,
+    "inner_servo_hz_min": 200.0,
+    "position_command_delay_ms_in_training": [
+      16,
+      30
+    ]
+  },
+  "joint_order_entity_14": [
+    "l_hip_yaw_joint",
+    "l_hip_roll_joint",
+    "l_hip_pitch_joint",
+    "l_calf_joint",
+    "l_ankle_joint",
+    "neck_pitch_joint",
+    "head_pitch_joint",
+    "head_yaw_joint",
+    "head_roll_joint",
+    "r_hip_yaw_joint",
+    "r_hip_roll_joint",
+    "r_hip_pitch_joint",
+    "r_calf_joint",
+    "r_ankle_joint"
+  ],
+  "joint_order_position_obs12": [
+    "l_hip_yaw_joint",
+    "l_hip_roll_joint",
+    "l_hip_pitch_joint",
+    "l_calf_joint",
+    "neck_pitch_joint",
+    "head_pitch_joint",
+    "head_yaw_joint",
+    "head_roll_joint",
+    "r_hip_yaw_joint",
+    "r_hip_roll_joint",
+    "r_hip_pitch_joint",
+    "r_calf_joint"
+  ],
+  "joint_order_joint_vel_obs14": [
+    "l_hip_yaw_joint",
+    "l_hip_roll_joint",
+    "l_hip_pitch_joint",
+    "l_calf_joint",
+    "l_ankle_joint",
+    "neck_pitch_joint",
+    "head_pitch_joint",
+    "head_yaw_joint",
+    "head_roll_joint",
+    "r_hip_yaw_joint",
+    "r_hip_roll_joint",
+    "r_hip_pitch_joint",
+    "r_calf_joint",
+    "r_ankle_joint"
+  ],
+  "default_joint_position_rad": {
+    "l_hip_yaw_joint": 0.0,
+    "l_hip_roll_joint": 0.0,
+    "l_hip_pitch_joint": 1.134464,
+    "l_calf_joint": -1.151917,
+    "l_ankle_joint": 0.0,
+    "neck_pitch_joint": -1.521229,
+    "head_pitch_joint": 1.451416,
+    "head_yaw_joint": 0.0,
+    "head_roll_joint": 0.0,
+    "r_hip_yaw_joint": 0.0,
+    "r_hip_roll_joint": 0.0,
+    "r_hip_pitch_joint": 1.134464,
+    "r_calf_joint": -1.151917,
+    "r_ankle_joint": 0.0
+  },
+  "joint_position_ranges_rad": {
+    "l_hip_yaw_joint": [
+      -0.436,
+      0.436
+    ],
+    "l_hip_roll_joint": [
+      -0.384,
+      0.384
+    ],
+    "l_hip_pitch_joint": [
+      -1.571,
+      1.571
+    ],
+    "l_calf_joint": [
+      -1.571,
+      1.571
+    ],
+    "neck_pitch_joint": [
+      -1.571,
+      1.877
+    ],
+    "head_pitch_joint": [
+      -1.571,
+      1.571
+    ],
+    "head_yaw_joint": [
+      -2.967,
+      2.967
+    ],
+    "head_roll_joint": [
+      -0.208,
+      0.208
+    ],
+    "r_hip_yaw_joint": [
+      -0.436,
+      0.436
+    ],
+    "r_hip_roll_joint": [
+      -0.384,
+      0.384
+    ],
+    "r_hip_pitch_joint": [
+      -1.571,
+      1.571
+    ],
+    "r_calf_joint": [
+      -1.571,
+      1.571
+    ]
+  },
+  "observation_layout_59": [
+    {
+      "name": "base_ang_vel",
+      "slice": [
+        0,
+        3
+      ],
+      "content": "gyro body angular velocity rad/s [wx, wy, wz]"
+    },
+    {
+      "name": "projected_gravity",
+      "slice": [
+        3,
+        6
+      ],
+      "content": "world gravity [0,0,-1] expressed in base_link frame (R^T * [0,0,-1])"
+    },
+    {
+      "name": "joint_pos",
+      "slice": [
+        6,
+        18
+      ],
+      "order": "joint_order_position_obs12",
+      "content": "encoder_reading - default_joint_position (rad); keep encoder zero bias"
+    },
+    {
+      "name": "joint_vel",
+      "slice": [
+        18,
+        32
+      ],
+      "order": "joint_order_joint_vel_obs14",
+      "content": "joint velocities rad/s"
+    },
+    {
+      "name": "last_action",
+      "slice": [
+        32,
+        46
+      ],
+      "order": "official 14-D action order",
+      "content": "previous raw 14-D action (head_roll raw channel included as in training); zeros at reset"
+    },
+    {
+      "name": "command_twist",
+      "slice": [
+        46,
+        49
+      ],
+      "content": "[0,0,0]"
+    },
+    {
+      "name": "command_head_pose",
+      "slice": [
+        49,
+        53
+      ],
+      "content": "[0,0,0,0]"
+    },
+    {
+      "name": "command_body_pose",
+      "slice": [
+        53,
+        59
+      ],
+      "content": "[0,0,0,0,0,0]"
+    }
+  ],
+  "action_layout_14": [
+    {
+      "index": 0,
+      "joint": "l_hip_yaw_joint",
+      "type": "joint_position",
+      "target": "default + 0.5 * a[0]"
+    },
+    {
+      "index": 1,
+      "joint": "l_hip_roll_joint",
+      "type": "joint_position",
+      "target": "default + 0.5 * a[1]"
+    },
+    {
+      "index": 2,
+      "joint": "l_hip_pitch_joint",
+      "type": "joint_position",
+      "target": "default + 0.5 * a[2]"
+    },
+    {
+      "index": 3,
+      "joint": "l_calf_joint",
+      "type": "joint_position",
+      "target": "default + 0.5 * a[3]"
+    },
+    {
+      "index": 4,
+      "joint": "neck_pitch_joint",
+      "type": "joint_position",
+      "target": "default + 0.5 * a[4]"
+    },
+    {
+      "index": 5,
+      "joint": "head_pitch_joint",
+      "type": "joint_position",
+      "target": "default + 0.5 * a[5]"
+    },
+    {
+      "index": 6,
+      "joint": "head_yaw_joint",
+      "type": "joint_position",
+      "target": "default + 0.5 * a[6]"
+    },
+    {
+      "index": 7,
+      "joint": "head_roll_joint",
+      "type": "joint_position",
+      "target": "HELD at HOME 0.0 (raw a[7] is ignored for the target but kept in last_action obs)"
+    },
+    {
+      "index": 8,
+      "joint": "r_hip_yaw_joint",
+      "type": "joint_position",
+      "target": "default + 0.5 * a[8]"
+    },
+    {
+      "index": 9,
+      "joint": "r_hip_roll_joint",
+      "type": "joint_position",
+      "target": "default + 0.5 * a[9]"
+    },
+    {
+      "index": 10,
+      "joint": "r_hip_pitch_joint",
+      "type": "joint_position",
+      "target": "default + 0.5 * a[10]"
+    },
+    {
+      "index": 11,
+      "joint": "r_calf_joint",
+      "type": "joint_position",
+      "target": "default + 0.5 * a[11]"
+    },
+    {
+      "index": 12,
+      "joint": "l_ankle_joint",
+      "type": "wheel_velocity",
+      "target": "20.0 * a[12] rad/s, clamped to +/-10 rad/s"
+    },
+    {
+      "index": 13,
+      "joint": "r_ankle_joint",
+      "type": "wheel_velocity",
+      "target": "20.0 * a[13] rad/s, clamped to +/-10 rad/s"
+    }
+  ],
+  "action_decoding": {
+    "joint_position_scale": 0.5,
+    "wheel_velocity_scale": 20.0,
+    "use_default_offset": true,
+    "clamp_position_to_joint_range": true,
+    "wheel_velocity_clip_rad_s": [
+      -10.0,
+      10.0
+    ],
+    "head_roll_hold_target_rad": 0.0,
+    "mouth_target_rad": 0.0
+  },
+  "safety": {
+    "stop_on_tilt_deg": 30.0,
+    "max_abs_wheel_velocity_rad_s": 10.0,
+    "notes": [
+      "Policy output is unbounded; clamp joint targets to joint range and wheel velocity targets to +/-10 rad/s.",
+      "Hold head_roll_joint at HOME 0.0 every tick; keep raw action[7] in the last_action observation slice.",
+      "First bring-up: add target rate limiting and emergency tilt cut-off; after standing the policy holds a four-roller HOME stance."
+    ]
+  },
+  "evaluation_reference": {
+    "protocol": "4 reset seeds (1,2,777,20261215) x 64 env x 500 steps = 256 full-flip fallen poses; hybrid gate mode/streak",
+    "metrics_mean_over_seeds": {
+      "success": 1.0,
+      "stand_fraction": 0.99,
+      "mean_end_height_m": 0.219,
+      "mean_end_tilt_deg": 0.45,
+      "four_wheel_contact_fraction": 0.997,
+      "joint_posture_rms_rad": 0.025,
+      "wheel_speed_mean_rad_s": 0.81,
+      "planar_speed_mean_m_s": 0.026,
+      "xy_drift_mean_m": 0.29,
+      "xy_drift_p95_m": 0.52,
+      "falls": 0
+    },
+    "per_seed_xy_drift_mean_m": {
+      "1": 0.3,
+      "2": 0.28,
+      "777": 0.26,
+      "20261215": 0.31
+    },
+    "per_seed_xy_drift_p95_m": {
+      "1": 0.47,
+      "2": 0.53,
+      "777": 0.47,
+      "20261215": 0.6
+    },
+    "notes": "Hybrid switches to the stand policy when upright (tilt<0.25 rad for 20 consecutive frames, exits if tilt>0.50 rad). All 256 tested full-flip fallen poses recover to the four-roller HOME/drive stance with head_roll held level; residual xy drift occurs during the recovery motion (mean ~0.29 m). Single recovery-only policy (v26 model_18000): success=1.00, stand=0.92, h=0.225, tilt=7 deg, wheels=0.73, qe=0.192, ws=0.2, drift=0.21."
+  }
+}
