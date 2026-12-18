@@ -309,7 +309,7 @@ def issue(
     vel_limit: float,
     servos: "ServoTwin | None",
 ) -> None:
-    command_position(
+    missed = command_position(
         bus,
         can_ids,
         {mid: hold_deg[mid] for mid in can_ids},
@@ -317,6 +317,21 @@ def issue(
         vel_limit=vel_limit,
         strict=False,
     )
+    # command_position(strict=False) 会吞掉掉线错误；整组都没发出去时再拉一次 CAN。
+    if can_ids and missed and len(missed) == len(can_ids):
+        try:
+            bus.read_status(can_ids[0])
+        except OSError as exc:
+            if _is_can_lost(exc):
+                _recover_can(bus)
+                command_position(
+                    bus,
+                    can_ids,
+                    {mid: hold_deg[mid] for mid in can_ids},
+                    torque,
+                    vel_limit=vel_limit,
+                    strict=False,
+                )
     if servos is not None:
         servos.write_degrees({mid: hold_deg[mid] for mid in servos.ids if mid in hold_deg})
 
@@ -841,28 +856,154 @@ def list_clips() -> int:
     return 0
 
 
+# SocketCAN 掉线：PCAN 重挂后旧套接字会报这些错。
+_CAN_LOST_ERRNOS = {6, 9, 19, 100, 101}  # ENXIO EBADF ENODEV ENETDOWN ENETUNREACH
+
+
+def _is_can_lost(exc: BaseException) -> bool:
+    if not isinstance(exc, OSError):
+        return False
+    if exc.errno in _CAN_LOST_ERRNOS:
+        return True
+    text = str(exc).lower()
+    return "no such device" in text or "network is down" in text
+
+
+def _wait_can_iface(iface: str, timeout_s: float = 6.0) -> bool:
+    """等 PCAN USB 重新枚举出 can0。"""
+    deadline = time.monotonic() + timeout_s
+    sysfs = Path(f"/sys/class/net/{iface}")
+    while time.monotonic() < deadline:
+        if sysfs.exists():
+            return True
+        time.sleep(0.2)
+    return sysfs.exists()
+
+
 def _force_can_up(iface: str = "can0") -> None:
     """PCAN USB 掉线重挂后 can0 常停在 DOWN，强制跑 setup。"""
     setup = REPO / "motor" / "setup_can0.sh"
     print(f"强制重启 {iface}: {setup}", flush=True)
+    if not _wait_can_iface(iface):
+        raise SystemExit(f"{iface} 不存在（PCAN-USB 未识别到）")
     try:
         subprocess.check_call([str(setup), iface])
     except (OSError, subprocess.CalledProcessError) as exc:
         raise SystemExit(f"抬起 {iface} 失败: {exc}") from exc
 
 
-def _open_bus_with_can_retry(scan_cfg: dict):
-    """扫不到关节时重启 can0 再扫一次（应对 PCAN urb abort / DOWN）。"""
+def _recover_can(bus, iface: str | None = None) -> None:
+    """can0 掉线后拉起接口，并给已打开的 MotorBus 换新套接字。"""
+    from ht_can import SocketCan
+
+    iface = iface or getattr(bus, "_can_iface", None) or "can0"
+    now = time.monotonic()
+    last = float(getattr(bus, "_can_recover_at", 0.0))
+    if getattr(bus, "_can_recover_failed", False) and now - last < 1.0:
+        raise OSError(6, f"{iface} 仍未恢复")
+    bus._can_recover_at = now
+    print(f"{iface} 掉线，自动拉起…", flush=True)
     try:
-        return open_bus(scan_cfg)
+        bus.close()
+    except OSError:
+        pass
+    try:
+        _force_can_up(iface)
+        bus.can = SocketCan(iface)
+    except (SystemExit, OSError) as exc:
+        bus._can_recover_failed = True
+        raise OSError(6, f"拉起 {iface} 失败: {exc}") from exc
+    bus._can_recover_failed = False
+    _wrap_can_io(bus)
+    print(f"{iface} 已重新拉起。", flush=True)
+
+
+def _wrap_can_io(bus) -> None:
+    """收包/清缓冲碰到掉线时先拉起再重试。"""
+    can = bus.can
+    if getattr(can, "_recover_wrapped", False):
+        return
+    orig_recv = can.recv
+    orig_flush = can.flush_rx
+
+    def recv(timeout=0.05):
+        try:
+            return orig_recv(timeout)
+        except OSError as exc:
+            if not _is_can_lost(exc):
+                raise
+            _recover_can(bus)
+            return bus.can.recv(timeout)
+
+    def flush_rx(limit: int = 128) -> int:
+        try:
+            return orig_flush(limit)
+        except OSError as exc:
+            if not _is_can_lost(exc):
+                raise
+            _recover_can(bus)
+            return bus.can.flush_rx(limit)
+
+    can.recv = recv
+    can.flush_rx = flush_rx
+    can._recover_wrapped = True
+
+
+def _arm_can_recover(bus, iface: str) -> None:
+    """发送帧掉线时自动拉起 can0，旧套接字作废后继续控关节。"""
+    if bus is None or getattr(bus, "_can_recover_armed", False):
+        return
+    bus._can_iface = iface
+    bus._can_recover_armed = True
+    bus._can_recover_failed = False
+    bus._can_recover_at = 0.0
+
+    from ht_can import motor_can_id
+
+    def send_cmd(motor_id: int, data: bytes, reply: bool = True) -> None:
+        frame_id = motor_can_id(motor_id, reply=reply)
+        try:
+            bus.can.send(frame_id, data, extended=True)
+        except OSError as exc:
+            if not _is_can_lost(exc):
+                raise
+            _recover_can(bus, iface)
+            bus.can.send(frame_id, data, extended=True)
+
+    bus.send_cmd = send_cmd
+    _wrap_can_io(bus)
+
+
+def _open_bus_with_can_retry(scan_cfg: dict):
+    """打开前若 can0 DOWN 就先拉起；扫不到关节时再重启一次。"""
+    iface = str(scan_cfg.get("interface", "can0"))
+    try:
+        from pose import ensure_can, iface_down_reason
+
+        if iface_down_reason(iface) is not None:
+            print(f"{iface} 未就绪，自动拉起。", flush=True)
+            ensure_can(iface)
+            if iface_down_reason(iface) is not None:
+                _force_can_up(iface)
+    except SystemExit:
+        _force_can_up(iface)
+    try:
+        bus, online = open_bus(scan_cfg)
     except SystemExit as first:
         msg = str(first)
         if "没有在线关节" not in msg and "处于 DOWN" not in msg and "不存在" not in msg:
             raise
         print(f"{msg} → 尝试重启 PCAN 后重扫。", flush=True)
-        iface = str(scan_cfg.get("interface", "can0"))
         _force_can_up(iface)
-        return open_bus(scan_cfg)
+        bus, online = open_bus(scan_cfg)
+    except OSError as first:
+        if not _is_can_lost(first):
+            raise
+        print(f"打开 {iface} 失败（{first}）→ 自动拉起后重试。", flush=True)
+        _force_can_up(iface)
+        bus, online = open_bus(scan_cfg)
+    _arm_can_recover(bus, iface)
+    return bus, online
 
 
 def play_clip(path_or_name: str, *, dry_run: bool) -> int:
@@ -908,15 +1049,28 @@ def play_clip(path_or_name: str, *, dry_run: bool) -> int:
     except KeyboardInterrupt:
         print("\n中断：先 unload 再卸力。", flush=True)
         if bus is not None and can_ids:
-            if not hold:
-                hold = read_degrees(bus, can_ids, strict=False)
             torque = abs(float(cfg.get("torque_nm", 2.0)))
             try:
+                if not hold:
+                    try:
+                        hold = read_degrees(bus, can_ids, strict=False)
+                    except OSError as exc:
+                        if not _is_can_lost(exc):
+                            raise
+                        _recover_can(bus)
+                        hold = read_degrees(bus, can_ids, strict=False)
                 safe_release(bus, cfg, can_ids, hold, torque, servos, keys)
                 released = True
                 servos = None
             except Exception as exc:
                 print(f"安全卸力失败: {exc}", flush=True)
+                try:
+                    if _is_can_lost(exc) or isinstance(exc, OSError):
+                        _recover_can(bus)
+                    bus.disable_all(can_ids, rounds=8)
+                    released = True
+                except Exception as exc2:
+                    print(f"拉起 CAN 后仍无法卸力: {exc2}", flush=True)
     finally:
         keys.close()
         if servos is not None:
@@ -1310,13 +1464,24 @@ def record_session() -> int:
         try:
             if body_ids:
                 if not hold:
-                    hold = sample_motor_deg(bus, body_ids, follow)
+                    try:
+                        hold = sample_motor_deg(bus, body_ids, follow)
+                    except OSError as exc:
+                        if not _is_can_lost(exc):
+                            raise
+                        _recover_can(bus)
+                        hold = sample_motor_deg(bus, body_ids, follow)
                     if servos is not None:
                         hold.update(servos.read_degrees())
                 safe_release(bus, cfg, body_ids, hold, hold_nm, servos, None)
                 servos = None
         except Exception as exc:
             print(f"卸力流程异常: {exc}", flush=True)
+            try:
+                if _is_can_lost(exc) or isinstance(exc, OSError):
+                    _recover_can(bus)
+            except Exception:
+                pass
             for mid in online:
                 try:
                     bus.disable(mid)

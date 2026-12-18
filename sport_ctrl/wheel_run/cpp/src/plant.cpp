@@ -14,6 +14,7 @@
 #include "wheel/health_log.hpp"
 #include "wheel/hold_guard.hpp"
 #include "wheel/lateral.hpp"
+#include "wheel/side_clip.hpp"
 #include "wheel/log_paths.hpp"
 #include "wheel/log_prune.hpp"
 #include "wheel/math.hpp"
@@ -120,7 +121,7 @@ struct PadSnap {
     float height = 0;
     int gear = 0;
     bool lt = false;
-    bool side_mode = false;  // RT 专用于横移时，右摇杆纵轴不传给升降。
+    bool side_mode = false;  // RT 专用于右移时，右摇杆纵轴不传给升降。
     bool connected = false;
     bool bogus = false;
     bool xbox = false;
@@ -129,6 +130,7 @@ struct PadSnap {
     bool m1_held = false;  // 北通左手下方指键 M1：按住开激光
     uint32_t edge_b = 0;
     uint32_t edge_y = 0;
+    uint32_t edge_clip = 0;  // RT + 方向键右的按下沿，松开后也保留。
     char path[64]{};
 };
 
@@ -138,6 +140,7 @@ struct LateralFrame {
     int direction = 0;  // 0 is recovery; a nonzero direction still requires RT and the same stick direction.
     bool running = false;
     bool send_pos = false;
+    bool clip = false;  // 右移片段：触发后播完，不要求一直按住方向键。
     std::array<float, 8> pos{};
     float neck = 0.f;
     float head_pitch = 0.f;
@@ -147,7 +150,7 @@ struct LateralFrame {
 };
 
 struct LateralRun {
-    enum Mode { Approach, Run, Recover } mode = Approach;
+    enum Mode { Approach, Run, Clip, Recover } mode = Approach;
     uint64_t started = 0;
     uint64_t brake_after = 0;
     uint64_t stable_since = 0;
@@ -155,6 +158,13 @@ struct LateralRun {
     std::array<float, 8> return_pos{};
     std::array<float, 4> held_head{};
     float command_y = 0.f;
+    bool clip = false;  // 右移播示教片段，左移仍走策略。
+    uint64_t clip_t0 = 0;
+    uint64_t blend_t0 = 0;
+    float blend_s = kSideClipBlendOutS;
+    std::array<float, 8> blend_from{};
+    float blend_neck0 = 0.f;
+    float blend_head0 = 0.f;
     LateralMotion motion;
     LateralAccelGuard accel_guard;
     LateralFrame frame{};
@@ -312,7 +322,9 @@ struct State {
     uint64_t roll_prev_ns = 0;
     std::atomic<uint8_t> roll_on{0};
     LateralActor lateral;
+    SideClip side_clip;
     LateralGate lateral_gate;
+    uint32_t clip_edge_seen = 0;  // 已处理的 RT + 方向键右按下沿。
     LateralRun lateral_run;  // Only the 50 Hz policy loop mutates this.
     LateralFrame lateral_frame;  // Published to CAN under mu_cmd.
     std::atomic<bool> lateral_tx_failed{false};
@@ -594,9 +606,12 @@ void* pad_thread(void* arg) {
     bool buttons[16]{};
     int spin_axis = 2, height_axis = 3, lt_axis = 5, rt_axis = 4;
     bool last_rt = false;
-    const bool side_configured = !s->args.lateral_model.empty();
+    const bool side_configured = !s->args.lateral_right_clip.empty();
     uint32_t edge_b = 0;
     uint32_t edge_y = 0;
+    uint32_t edge_clip = 0;
+    bool last_clip_chord = false;
+    bool clip_chord_armed = false;
     char path[64]{};
     double next_open = 0;
     timespec next{};
@@ -624,6 +639,11 @@ void* pad_thread(void* arg) {
         snap.m1_held = m1;
         snap.edge_b = edge_b;
         snap.edge_y = edge_y;
+        const bool clip_chord = connected && !bogus && snap.side_mode && axis[6] >= 0.5f;
+        if (!clip_chord) clip_chord_armed = connected && !bogus;
+        else if (clip_chord_armed && !last_clip_chord) ++edge_clip;
+        last_clip_chord = clip_chord;
+        snap.edge_clip = edge_clip;
         std::snprintf(snap.path, sizeof(snap.path), "%s", path);
         if (bogus || !connected) {
             snap.fwd = snap.turn = snap.spin = snap.height = 0;
@@ -659,6 +679,8 @@ void* pad_thread(void* arg) {
         std::memset(buttons, 0, sizeof(buttons));
         std::memset(seen, 0, sizeof(seen));
         std::memset(axis, 0, sizeof(axis));
+        last_clip_chord = false;
+        clip_chord_armed = false;
         path[0] = 0;
         publish(false);
     };
@@ -886,6 +908,8 @@ void* body_thread(void* arg) {
                 if (hat >= 0.5f) dir = 1;
                 else if (hat <= -0.5f) dir = -1;
             }
+            // RT + 方向键右留给右移片段，不再叠侧倾。
+            if (pad.side_mode && dir > 0) dir = 0;
             float scale = pad.lt ? 1.f : 0.5f;
             float span = 1.f;
             for (int id : {4, 9}) {
@@ -990,7 +1014,7 @@ void* wheel_thread(void* arg) {
             float scale = pad.gear ? 1.f : 0.5f;
             float cap = s->args.vmax * scale;
             // 配置横移后横轴仅用于触发策略；即使模型缺失或回中前也不能回退成自转。
-            const float spin = s->args.lateral_model.empty() ? pad.spin : 0.f;
+            const float spin = s->args.lateral_right_clip.empty() ? pad.spin : 0.f;
             WheelPair tgt = wheel_targets(pad.fwd, pad.turn, spin, cap, s->args.turn * scale, s->args.spin * scale);
             ShowCmd show = copy_show(s);
             const bool show_lock = show_live(s, show) && show.lock_wheels;
@@ -1352,7 +1376,10 @@ void* can_thread(void* arg) {
             const auto pad = copy_pad(s);
             const bool valid = lateral_packet_valid(lateral.stamp, mono_ns(), lateral.b_edge, pad.edge_b,
                                                      g_sig || s->estop.load() || s->phase.load() != PhLateral);
-            const bool held = lateral_stick_held(lateral.direction, pad.spin, pad.side_mode, pad.connected && !pad.bogus);
+            const bool held = lateral.clip
+                                  ? (pad.connected && !pad.bogus)
+                                  : lateral_stick_held(lateral.direction, pad.spin, pad.side_mode,
+                                                       pad.connected && !pad.bogus);
             if (lateral.stamp && lateral.direction != 0 && (!valid || !held))
                 s->lateral_hold_lost.store(true);
             const auto allowed = [&] {
@@ -1383,7 +1410,7 @@ void* can_thread(void* arg) {
             if (lateral_zero_ok && valid && same_mode && lateral.send_pos && lateral_cycle.send_pos &&
                 (lateral.direction == 0 || allowed())) {
                 const int start = first_half ? 0 : 4;
-                const float speed = lateral.running ? kLateralLegSpeed : kLateralApproachSpeed;
+                const float speed = lateral.clip ? 2.5f : (lateral.running ? kLateralLegSpeed : kLateralApproachSpeed);
                 for (int i = start; i < start + 4; ++i) {
                     const int id = kLateralId[kLateralLegEntity[i]];
                     if (!sent(send_body_position(s, guards[id], id, lateral_cycle.pos[i], speed,
@@ -2023,7 +2050,7 @@ void* show_thread(void* arg) {
     double respawn_at = 0;
     auto spawn = [&]() {
         if (child > 0) return;
-        const bool rt_lateral = !s->args.lateral_model.empty();
+        const bool rt_lateral = !s->args.lateral_right_clip.empty();
         char* argv[] = {const_cast<char*>("python3"), const_cast<char*>("-u"), const_cast<char*>(script),
                         const_cast<char*>(sock_path), const_cast<char*>(s->args.config.c_str()),
                         rt_lateral ? const_cast<char*>("--rt-lateral") : nullptr, nullptr};
@@ -2321,13 +2348,14 @@ void tick_getup(State* s) {
 
 bool lateral_manual_centered(const PadSnap& p) {
     return p.connected && !p.bogus && deadzone(p.fwd) == 0.f && deadzone(p.turn) == 0.f &&
-           deadzone(p.height) == 0.f && std::fabs(p.axis[6]) < 0.5f && !p.lb_held && !p.y_held &&
+           deadzone(p.height) == 0.f && p.axis[6] > -0.5f && !p.lb_held && !p.y_held &&
            !(p.lt && p.axis[7] <= -0.5f);
 }
 
 bool tick_lateral(State* s, const PadSnap& pad, uint32_t ph) {
-    if (!s->lateral.ready() || (ph != PhDrive && ph != PhLateral)) {
+    if (!s->side_clip.ready() || (ph != PhDrive && ph != PhLateral)) {
         s->lateral_gate.reset();
+        s->clip_edge_seen = pad.edge_clip;
         return false;
     }
 
@@ -2355,6 +2383,7 @@ bool tick_lateral(State* s, const PadSnap& pad, uint32_t ph) {
                        std::fabs(fb[kLateralRightWheel].velocity) < .5f;
     const bool neutral = lateral_manual_centered(pad);
     auto& run = s->lateral_run;
+    if (ph == PhLateral) s->clip_edge_seen = pad.edge_clip;
 
     if (ph == PhDrive) {
         const auto pitch = s->pitch_mode.load();
@@ -2366,15 +2395,21 @@ bool tick_lateral(State* s, const PadSnap& pad, uint32_t ph) {
                               std::fabs(load_f(s->cmd_l_bits)) < .05f && std::fabs(load_f(s->cmd_r_bits)) < .05f &&
                               std::fabs(load_f(s->roll_bits)) < .02f &&
                               (!show_live(s, show) || (!show.mask && !show.lock_wheels && !show.head_busy));
-        const int dir = s->lateral_gate.step(now, pad.spin, eligible, pad.side_mode);
-        if (!dir) return false;
+        const bool pressed = pad.edge_clip != s->clip_edge_seen;
+        s->clip_edge_seen = pad.edge_clip;
+        if (!pressed) return false;
+        if (!eligible) {
+            std::printf("右移未开始：请先站稳、摇杆回中、两轮停住。\n");
+            return false;
+        }
 
         run = {};
         run.started = now;
         run.brake_after = now + kLateralFrameNs;
         run.frame.stamp = now;
         run.frame.b_edge = pad.edge_b;
-        run.frame.direction = dir;
+        run.frame.direction = -1;  // 右移片段沿用右向保持位，触发改为方向键。
+        run.frame.clip = true;
         const float height = load_f(s->height_bits);
         for (int i = 0; i < 8; ++i) {
             const int id = kLateralId[kLateralLegEntity[i]];
@@ -2387,6 +2422,7 @@ bool tick_lateral(State* s, const PadSnap& pad, uint32_t ph) {
         }
         run.frame.neck = fb[kLateralNeck].position;
         run.frame.head_pitch = fb[kLateralHeadPitch].position;
+        run.clip = true;
         s->lateral.reset();
         s->lateral_tx_failed.store(false);
         s->lateral_hold_lost.store(false);
@@ -2397,12 +2433,13 @@ bool tick_lateral(State* s, const PadSnap& pad, uint32_t ph) {
             s->lateral_frame = run.frame;
         }
         s->show_epoch.fetch_add(1);
-        std::printf("横移：%s。先到侧移站姿并保持头颈，再执行腿和轮；松开 RT 或右摇杆退出。\n",
-                    dir > 0 ? "左" : "右");
+        std::printf("右移：先缓到片段起点，再播 vy_n004；起停有缓冲。按 B 可中止。\n");
         return true;
     }
 
-    const bool held = lateral_stick_held(run.frame.direction, pad.spin, pad.side_mode, pad.connected && !pad.bogus);
+    const bool held = run.clip ? (pad.connected && !pad.bogus)
+                               : lateral_stick_held(run.frame.direction, pad.spin, pad.side_mode,
+                                                    pad.connected && !pad.bogus);
     const bool valid = !g_sig && !s->estop.load() && pad.edge_b == run.frame.b_edge;
     if (!valid) return true;
     auto& frame = run.frame;
@@ -2425,11 +2462,12 @@ bool tick_lateral(State* s, const PadSnap& pad, uint32_t ph) {
     // 舵机不参与侧移动作；头俯仰和脖子在进入后要到达训练位，运行中偏离才退出。
     bool head_still = std::fabs(show.servo_yaw) < 14.f && std::fabs(show.servo_roll) < 14.f;
     const bool running = run.mode == LateralRun::Run;
+    const bool clip_playing = run.mode == LateralRun::Clip;
     if (running) {
         for (const int entity : {kLateralNeck, kLateralHeadPitch, 7, 8})
             head_still &= std::fabs(motor_at(entity) * kLateralSign[entity] - kLateralHome[entity]) < .35f;
     }
-    const bool attitude_ok = imu_valid && lateral_tilt_allowed(imu.projected[2], gxy, running);
+    const bool attitude_ok = imu_valid && lateral_tilt_allowed(imu.projected[2], gxy, running || clip_playing);
     const bool timed_out = run.mode == LateralRun::Approach && now - run.started > 12000000000ull;
     const auto accel_event = run.accel_guard.step(imu.accel_m_s2, now);
     frame.log.requested.reset();
@@ -2446,14 +2484,27 @@ bool tick_lateral(State* s, const PadSnap& pad, uint32_t ph) {
         s->lateral.reset();
     };
     if (run.mode != LateralRun::Recover &&
-        (!held || !fresh || !attitude_ok || accel_event != LateralAccelEvent::Ok ||
+        (!held || !fresh || !attitude_ok ||
+         (!clip_playing && accel_event != LateralAccelEvent::Ok) ||
+         (clip_playing && accel_event == LateralAccelEvent::Impact) ||
          !head_still || timed_out || s->lateral_tx_failed.load() || s->lateral_hold_lost.load())) {
         const char* reason = "策略帧曾中断";
         if (!pad.connected || pad.bogus) reason = "手柄断开或输入异常";
-        else if (!pad.side_mode) reason = "RT 已松开";
-        else if (!held) reason = "右摇杆已松开或换向";
+        else if (!run.clip && !pad.side_mode) reason = "RT 已松开";
+        else if (!held) reason = "右移输入已松开";
         else if (timed_out) reason = "未确认停车或未到训练站姿";
-        else if (!fresh) reason = "关节反馈过期或故障";
+        else if (!fresh) {
+            reason = "关节反馈过期或故障";
+            std::printf("右移反馈：");
+            for (int i = 0; i < 14; ++i) {
+                if (i == 7 || i == 8) continue;
+                const bool ok = fb[i].t_pos_ns && !age_exceeds(now, fb[i].t_pos_ns, 150000000) && fb[i].fault == 0;
+                if (!ok)
+                    std::printf(" %d(age %.0fms fault %u)", kLateralId[i],
+                                fb[i].t_pos_ns ? (now - fb[i].t_pos_ns) * 1e-6 : -1.0, fb[i].fault);
+            }
+            std::printf("\n");
+        }
         else if (!attitude_ok || accel_event != LateralAccelEvent::Ok) {
             std::printf("横移 IMU：ok=%d g=(%.3f,%.3f,%.3f) |gyro|=%.2f rad/s |accel|=%.2f m/s²\n",
                         imu.ok, imu.projected[0], imu.projected[1], imu.projected[2], gyro, imu.accel_m_s2);
@@ -2481,8 +2532,9 @@ bool tick_lateral(State* s, const PadSnap& pad, uint32_t ph) {
     if (run.mode == LateralRun::Approach) {
         if (braked) {
             bool arrived = true;
-            const float neck_target = lateral_fixed_motor(kLateralNeck);
-            const float head_target = lateral_fixed_motor(kLateralHeadPitch);
+            const auto clip0 = run.clip ? s->side_clip.first() : SideClipSample{};
+            const float neck_target = run.clip ? clip0.neck : lateral_fixed_motor(kLateralNeck);
+            const float head_target = run.clip ? clip0.head_pitch : lateral_fixed_motor(kLateralHeadPitch);
             if (!frame.send_pos) {
                 frame.neck = fb[kLateralNeck].position;
                 frame.head_pitch = fb[kLateralHeadPitch].position;
@@ -2496,7 +2548,7 @@ bool tick_lateral(State* s, const PadSnap& pad, uint32_t ph) {
             for (int i = 0; i < 8; ++i) {
                 const int entity = kLateralLegEntity[i];
                 if (!frame.send_pos) frame.pos[i] = fb[entity].position;
-                const float target = lateral_leg_target(i, 0.f);
+                const float target = run.clip ? clip0.leg[i] : lateral_leg_target(i, 0.f);
                 frame.pos[i] = ramp(frame.pos[i], target, kLateralApproachSpeed, .02f);
                 arrived &= std::fabs(frame.pos[i] - target) < .005f &&
                            std::fabs(fb[entity].position - target) < .09f && std::fabs(fb[entity].velocity) < .6f;
@@ -2506,14 +2558,24 @@ bool tick_lateral(State* s, const PadSnap& pad, uint32_t ph) {
             if (!arrived || !quiet_accel || gyro >= .5f || gxy >= .18f) run.stable_since = 0;
             else if (!run.stable_since) run.stable_since = now;
             else if (now - run.stable_since >= 160000000) {
-                run.mode = LateralRun::Run;
                 run.started = now;
-                run.next_report = now;  // 立即记录首个策略帧，短测也留下诊断。
-                std::array<float, 8> measured{};
-                for (int i = 0; i < 8; ++i) measured[i] = fb[kLateralLegEntity[i]].position;
-                run.motion.reset(measured);
-                std::printf("横移：侧移站姿已到位，开始 50 Hz 推理、200 ms 渐入（vy ±%.2f m/s，轮速 ±%.0f rad/s，腿力矩 %.0f N·m）。\n",
-                            kLateralSpeed, kLateralWheelMax, kLateralEffort);
+                run.next_report = now;
+                if (run.clip) {
+                    run.mode = LateralRun::Clip;
+                    run.clip_t0 = now;
+                    for (int i = 0; i < 8; ++i) run.blend_from[i] = frame.pos[i];
+                    run.blend_neck0 = frame.neck;
+                    run.blend_head0 = frame.head_pitch;
+                    std::printf("横移：右移起点已到位，%.1f 秒缓冲后播片段（%.2f s）。\n",
+                                kSideClipBlendInS, s->side_clip.duration());
+                } else {
+                    run.mode = LateralRun::Run;
+                    std::array<float, 8> measured{};
+                    for (int i = 0; i < 8; ++i) measured[i] = fb[kLateralLegEntity[i]].position;
+                    run.motion.reset(measured);
+                    std::printf("横移：侧移站姿已到位，开始 50 Hz 推理、200 ms 渐入（vy ±%.2f m/s，轮速 ±%.0f rad/s，腿力矩 %.0f N·m）。\n",
+                                kLateralSpeed, kLateralWheelMax, kLateralEffort);
+                }
             }
         } else {
             run.stable_since = 0;
@@ -2521,6 +2583,55 @@ bool tick_lateral(State* s, const PadSnap& pad, uint32_t ph) {
         }
         publish();
         return true;
+    }
+
+    if (run.mode == LateralRun::Clip) {
+        const float t = static_cast<float>(now - run.clip_t0) * 1e-9f;
+        const float duration = s->side_clip.duration();
+        if (t >= duration + kSideClipBlendOutS) {
+            recover("右移片段结束");
+        } else {
+            const auto pose = s->side_clip.sample(std::min(t, duration));
+            const float in_u = pose_fraction(now - run.clip_t0, kSideClipBlendInS);
+            float out_u = 0.f;
+            if (t > duration) out_u = pose_fraction(now - run.clip_t0 - static_cast<uint64_t>(duration * 1e9f),
+                                                    kSideClipBlendOutS);
+            for (int i = 0; i < 8; ++i) {
+                float target = pose_angle(run.blend_from[i], pose.leg[i], in_u);
+                if (out_u > 0.f) target = pose_angle(pose.leg[i], run.return_pos[i], out_u);
+                frame.pos[i] = ramp(frame.pos[i], target, kSideClipLegSpeed, .02f);
+            }
+            float neck = pose_angle(run.blend_neck0, pose.neck, in_u);
+            float head = pose_angle(run.blend_head0, pose.head_pitch, in_u);
+            if (out_u > 0.f) {
+                neck = pose_angle(pose.neck, neck, out_u);
+                head = pose_angle(pose.head_pitch, head, out_u);
+            }
+            frame.neck = ramp(frame.neck, neck, kLateralApproachSpeed, .02f);
+            frame.head_pitch = ramp(frame.head_pitch, head, kLateralApproachSpeed, .02f);
+            float fade = 1.f;
+            if (t < kSideClipWheelFadeS) fade = pose_fraction(now - run.clip_t0, kSideClipWheelFadeS);
+            if (t > duration - kSideClipWheelFadeS) {
+                const float left = std::max(0.f, duration - t);
+                fade = std::min(fade, pose_fraction(static_cast<uint64_t>((kSideClipWheelFadeS - left) * 1e9f),
+                                                    kSideClipWheelFadeS));
+                fade = 1.f - fade;
+            }
+            if (t >= duration) fade = 0.f;
+            const float wheel_l = fade * pose.wheel_left;
+            const float wheel_r = fade * pose.wheel_right;
+            frame.wheel_left = ramp(frame.wheel_left, wheel_l, kLateralWheelAccel, .02f);
+            frame.wheel_right = ramp(frame.wheel_right, wheel_r, kLateralWheelAccel, .02f);
+            frame.running = t < duration;
+            frame.send_pos = true;
+            publish();
+            if (now >= run.next_report) {
+                std::printf("右移片段：t=%.2f/%.2f s，轮6/1 %+.2f/%+.2f rad/s。\n",
+                            std::min(t, duration), duration, frame.wheel_left, frame.wheel_right);
+                run.next_report = now + 1000000000ull;
+            }
+            return true;
+        }
     }
 
     if (run.mode == LateralRun::Run) {
@@ -2585,7 +2696,7 @@ bool tick_lateral(State* s, const PadSnap& pad, uint32_t ph) {
     publish();
     if (!arrived || gyro > .6f) run.stable_since = 0;
     else if (!run.stable_since) run.stable_since = now;
-    else if (now - run.stable_since >= 160000000 && neutral && std::fabs(pad.spin) <= kLateralCenter && gxy < .18f) {
+    else if (now - run.stable_since >= 160000000 && neutral && std::fabs(pad.axis[6]) < 0.5f && gxy < .18f) {
         Lock lk(s->mu_cmd);
         uint32_t expected = PhLateral;
         if (s->phase.compare_exchange_strong(expected, PhDrive)) {
@@ -2610,6 +2721,7 @@ int run(const Args& args) {
     auto state = std::make_unique<State>();
     State* s = state.get();
     s->args = args;
+    if (s->args.lateral_right_clip.empty()) s->args.lateral_right_clip = kSideClipDefaultPath;
     std::string err;
     if (!load_yaml(args.config, s->cfg, err)) {
         std::fprintf(stderr, "%s\n", err.c_str());
@@ -2796,16 +2908,17 @@ int run(const Args& args) {
     } else {
         std::printf("向前翻滚没载入（%s）。\n", s->roll.reason().c_str());
     }
-    if (!args.lateral_model.empty()) {
-        if (!s->imu || args.wheel_hz != 100 || args.swap_wheels) {
-            std::fprintf(stderr, "横移禁用：需要 IMU、100 Hz CAN 节拍和原厂左右轮接线。\n");
-        } else if (s->lateral.load(args.lateral_model)) {
-            std::printf("横移策略已载入：%s。50 Hz，侧移 v1，vy ±%.2f m/s，轮速 ±%.0f rad/s，腿力矩 %.0f N·m。"
-                        "站稳后按住 RT，再左右拨右摇杆。\n",
-                        args.lateral_model.c_str(), kLateralSpeed, kLateralWheelMax, kLateralEffort);
-        } else {
-            std::fprintf(stderr, "横移权重加载失败：%s。普通轮行仍可用。\n", args.lateral_model.c_str());
-        }
+    if (!s->imu || args.wheel_hz != 100 || args.swap_wheels) {
+        std::fprintf(stderr, "右移片段禁用：需要 IMU、100 Hz CAN 节拍和原厂左右轮接线。\n");
+        s->args.lateral_right_clip.clear();
+    } else if (s->side_clip.load(s->args.lateral_right_clip)) {
+        std::printf("平移策略已关闭。右移播放片段：%s（%.2f s）。起点缓冲 %.1f s，结束缓冲 %.1f s，腿速不超过 %.0f rad/s。"
+                    "站稳后按下 RT + 方向键右即播放，不用一直按。\n",
+                    s->side_clip.path().c_str(), s->side_clip.duration(), kSideClipBlendInS, kSideClipBlendOutS,
+                    kSideClipLegSpeed);
+    } else {
+        std::fprintf(stderr, "右移片段没载入（%s）。普通轮行仍可用。\n", s->side_clip.reason().c_str());
+        s->args.lateral_right_clip.clear();
     }
     std::printf("驾驶和翻滚中摇杆、B 卸力保持有效。CAN 重连后收到有效位置回包，不触发保护卸力。\n");
     s->phase.store(PhWait);
@@ -2939,10 +3052,10 @@ int run(const Args& args) {
         }
         last_pitch_mode = PitchMode::Off;
         std::printf("已站稳。前 %.0f 秒轮速为 0。左摇杆前进和转弯，右摇杆上下升降。\n", kSpeedArmS);
-        if (s->lateral.ready()) std::printf("按住 RT 后左右拨右摇杆横移；松开 RT 或摇杆退出。RT 按住时不升降。\n");
-        else if (args.lateral_model.empty()) std::printf("未配置横移：右摇杆左右仍用于原地自转。\n");
+        if (s->side_clip.ready()) std::printf("按下 RT + 方向键右即播放右移序列，不用一直按。按 B 中止。左移关闭。\n");
+        else std::printf("未配置右移片段：右摇杆左右仍用于原地自转。\n");
         std::printf("RB 开关头部张望。%sX 切灯。十字键上下调音量，左右侧倾。LB 起身，LT+上向前翻滚。短按 Y 切换平衡。\n",
-                    args.lateral_model.empty() ? "RT 张嘴并鸭叫。" : "");
+                    s->side_clip.ready() ? "" : "RT 张嘴并鸭叫。");
         std::printf("默认半速，按住 LT 全速。短按 Y 开关自平衡。B 先到卸力姿态，再按 B 直接卸力。Ctrl+C 退出。\n");
         next_print = mono_s();
         next_log = mono_s();

@@ -8,6 +8,7 @@ add_executable(wheel_drive
     src/getup.cpp
     src/roll.cpp
     src/lateral.cpp
+    src/side_clip.cpp
     src/health_log.cpp
     src/policy_log.cpp
     src/log_prune.cpp

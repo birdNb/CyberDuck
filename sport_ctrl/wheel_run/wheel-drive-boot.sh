@@ -8,7 +8,7 @@ ROOT="$(cd "${HERE}/../.." && pwd -P)"
 MOTOR="${ROOT}/motor"
 IFACE="can0"
 BIN="${ROOT}/build-wheel/sport_ctrl/wheel_run/cpp/wheel_drive"
-LATERAL_MODEL="${ROOT}/sport_ctrl/policies/cyberduck_side_step_v1/actor.bin"
+LATERAL_RIGHT_CLIP="${ROOT}/sport_ctrl/pose_contrl/play_twin/csv_file/vy_n004_joints.csv"
 
 # 同盘改目录名，保留历史。新旧目录同时存在时不覆盖任何日志。
 legacy_logs="${HERE}/logs"
@@ -45,4 +45,4 @@ fi
 echo "等待 2 秒再启动驾驶程序…"
 sleep 2
 exec "${BIN}" --config "${ROOT}/sport_ctrl/pose_contrl/pose_config.yaml" --wheel-hz 100 --body-hz 100 \
-  --lateral-model "${LATERAL_MODEL}" --can-log-id 9
+  --lateral-right-clip "${LATERAL_RIGHT_CLIP}" --can-log-id 9

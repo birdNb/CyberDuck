@@ -3,6 +3,7 @@
 #include "wheel/health_log.hpp"
 #include "wheel/hold_guard.hpp"
 #include "wheel/lateral.hpp"
+#include "wheel/side_clip.hpp"
 #include "wheel/math.hpp"
 #include "wheel/pitch_lqr.hpp"
 #include "wheel/plant.hpp"
@@ -29,7 +30,8 @@ void usage() {
         << "  --vmax 20           按住 LT 的全速 rad/s，不按只有一半\n"
         << "  --turn 12          左摇杆转弯上限，同样按 LT 才到全额\n"
         << "  --spin 8           未配置横移时的右摇杆自转上限\n"
-        << "  --lateral-model 文件 加载横移权重，站稳后按住 RT 并左右拨右摇杆触发\n"
+        << "  --lateral-model 文件 保留兼容，平移策略已关闭，传入后忽略\n"
+        << "  --lateral-right-clip 文件 右移播放的孪生 CSV，默认 vy_n004_joints.csv\n"
         << "  --accel 40          轮速斜坡 rad/s^2\n"
         << "  --speed-smooth 0.04 轮速低通时间常数秒\n"
         << "  --tqe 2             腿的力矩上限 N·m\n"
@@ -229,6 +231,7 @@ int self_test(const std::string& config_path, const std::string& lateral_model) 
     expect(lean != cfg.poses.end() && lean->second.has(4) && near(lean->second.deg[4], 20.f), "右侧倾");
     fail += pitch_self_test();
     fail += lateral_self_test(lateral_model);
+    fail += side_clip_self_test(kSideClipDefaultPath);
     fail += health_log_self_test();
     if (fail) {
         std::cerr << "自检未通过，" << fail << " 项\n";
@@ -259,6 +262,8 @@ int main(int argc, char** argv) {
             args.pose = argv[++i];
         } else if (a == "--lateral-model" && i + 1 < argc) {
             args.lateral_model = argv[++i];
+        } else if (a == "--lateral-right-clip" && i + 1 < argc) {
+            args.lateral_right_clip = argv[++i];
         } else if (a == "--vmax" && i + 1 < argc) {
             if (!take_float(i, argc, argv, args.vmax)) return 2;
         } else if (a == "--turn" && i + 1 < argc) {

@@ -10,6 +10,7 @@ struct Args {
     std::string iface = "can0";
     std::string pose = "drive";
     std::string lateral_model;
+    std::string lateral_right_clip;
     float vmax = 20.f;
     float turn = 12.f;
     float spin = 8.f;
