@@ -60,10 +60,10 @@ MAX_VX = 0.30
 MAX_VX_BACK = 0.20
 MAX_VY = 0.20
 MAX_WZ = 0.60
-LEG_TORQUE = 1.0
-HEAD_TORQUE = 1.0
+LEG_TORQUE = 4.0
+HEAD_TORQUE = 4.0
 STAND_VEL = 2.0
-GAIT_VEL = 8.0
+GAIT_VEL = 4.0
 FALL_GXY = 0.55
 CAN_IDS = list(range(1, 13))
 
@@ -79,7 +79,7 @@ JOINTS = (
     ("l_hip_yaw", 10, False, 0.0, -1.0, -0.80, 0.80, True),
     ("l_hip_roll", 9, False, -0.0873, 1.0, -0.60, 0.60, True),
     ("l_hip_pitch", 8, False, 0.85, 1.0, -1.80, 1.80, True),
-    ("l_calf", 7, False, -1.20, -1.0, -0.40, 2.20, True),
+    ("l_calf", 7, False, -1.20, -1.0, -2.20, 0.40, True),
     ("l_ankle", 6, False, 0.35, 1.0, -1.20, 1.20, True),
     ("neck_pitch", 12, False, -0.18, -1.0, -1.20, 1.20, False),
     ("head_pitch", 11, False, -0.10, 1.0, -1.20, 1.20, False),
@@ -266,12 +266,18 @@ class HeadServos:
         self.bus = None
         self.yaw_raw = 2144
         self.roll_raw = 2048
+        self._torque_on = False
+        self._cmd_raw: tuple[int, int] | None = None
+        self._last_deg = (0.0, 0.0)
         try:
             from bus_servo import FtScsBus
 
             self.bus = FtScsBus("/dev/ttyMSM0", baudrate=1000000, timeout=0.02, write_timeout=0.02)
             self.bus.ping(13)
             self.bus.ping(14)
+            # 热路径读位置：超时压到 6 ms，避免 20 ms 超时把 50 Hz 拖垮。
+            self.bus.timeout = 0.006
+            self.bus.ser.timeout = 0.006
             self.ok = True
             say("头 yaw/roll 舵机已接通。")
         except Exception as exc:
@@ -280,27 +286,36 @@ class HeadServos:
     def command(self, yaw_deg: float, roll_deg: float) -> None:
         if not self.ok or self.bus is None:
             return
-        yaw = int(round(self.yaw_raw + yaw_deg / 360.0 * 4096.0))
-        roll = int(round(self.roll_raw + roll_deg / 360.0 * 4096.0))
+        yaw = max(0, min(4095, int(round(self.yaw_raw + yaw_deg / 360.0 * 4096.0))))
+        roll = max(0, min(4095, int(round(self.roll_raw + roll_deg / 360.0 * 4096.0))))
         try:
-            self.bus.write_u8(13, 0x28, 1)
-            self.bus.write_u8(14, 0x28, 1)
-            self.bus.write_u16(13, 0x2A, max(0, min(4095, yaw)))
-            self.bus.write_u16(14, 0x2A, max(0, min(4095, roll)))
+            if not self._torque_on:
+                self.bus.write_u8(13, 0x28, 1, flush=False)
+                self.bus.write_u8(14, 0x28, 1, flush=False)
+                self._torque_on = True
+                self._cmd_raw = None
+            if self._cmd_raw == (yaw, roll):
+                return
+            # ttyMSM0 上 flush 会抖到十几毫秒；写完不刷，下一拍再读。
+            self.bus.write_u16(13, 0x2A, yaw, flush=False)
+            self.bus.write_u16(14, 0x2A, roll, flush=False)
+            self._cmd_raw = (yaw, roll)
         except Exception:
-            pass
+            self._torque_on = False
+            self._cmd_raw = None
 
     def read(self) -> tuple[float, float]:
         if not self.ok or self.bus is None:
-            return 0.0, 0.0
+            return self._last_deg
         try:
-            yaw_raw = int(self.bus.read_u16(13, 0x38))
-            roll_raw = int(self.bus.read_u16(14, 0x38))
+            yaw_raw = int(self.bus.read_u16(13, 0x38, flush=False))
+            roll_raw = int(self.bus.read_u16(14, 0x38, flush=False))
             yaw = (yaw_raw - self.yaw_raw) * 360.0 / 4096.0
             roll = (roll_raw - self.roll_raw) * 360.0 / 4096.0
+            self._last_deg = (yaw, roll)
             return yaw, roll
         except Exception:
-            return 0.0, 0.0
+            return self._last_deg
 
     def release(self) -> None:
         if not self.ok or self.bus is None:
@@ -310,6 +325,8 @@ class HeadServos:
             self.bus.write_u8(14, 0x28, 0)
         except Exception:
             pass
+        self._torque_on = False
+        self._cmd_raw = None
 
 
 def load_offsets() -> dict[int, float]:
@@ -455,7 +472,7 @@ def send_pose(
             reply=False,
         )
     try:
-        bus.collect(timeout=0.004)
+        bus.pump()
     except OSError:
         pass
     servos.command(target_deg.get(13, 0.0), target_deg.get(14, 0.0))
@@ -483,6 +500,14 @@ def joint_obs(
     return q, qd
 
 
+def home_outside_limits() -> list[str]:
+    bad = []
+    for name, _can, _servo, home, _sign, lo, hi, _leg in JOINTS:
+        if home < lo or home > hi:
+            bad.append(f"{name} HOME {home:.3f} 不在 [{lo:.3f}, {hi:.3f}]")
+    return bad
+
+
 def action_to_deg(action: np.ndarray, offsets: dict[int, float]) -> dict[int, float]:
     out: dict[int, float] = {}
     for i, (_name, can, _servo, home, sign, lo, hi, _leg) in enumerate(JOINTS):
@@ -491,6 +516,126 @@ def action_to_deg(action: np.ndarray, offsets: dict[int, float]) -> dict[int, fl
         motor = sign * q_sim
         out[can] = math.degrees(motor) + offsets.get(can, 0.0)
     return out
+
+
+def deg_to_action(target_deg: dict[int, float], offsets: dict[int, float]) -> np.ndarray:
+    """把实际下发的电机角还原成动作，供下一拍 last_action 使用。"""
+    action = np.zeros(14, dtype=np.float64)
+    for i, (_name, can, _servo, home, sign, lo, hi, _leg) in enumerate(JOINTS):
+        motor = math.radians(float(target_deg.get(can, 0.0)) - offsets.get(can, 0.0))
+        q_sim = min(hi, max(lo, sign * motor))
+        action[i] = (q_sim - home) / ACTION_SCALE
+    return action
+
+
+# 零速站立：策略负责前后，左右只做很慢的纠偏。
+# 18:09 日志里小腿实测落后指令约 5 拍（100 ms）。上一版 KP 过大，轻微干扰后
+# 指令峰峰值到 30°，3.5 Hz 对打，关节跟不上就自激。站立 grav_y 本身约 -0.09。
+# 左侧降低时 gy>0，wx>0 为右肩向下。
+STAND_GY_TAU = 0.12
+STAND_WX_TAU = 0.28
+STAND_CALF_KP = 0.28
+STAND_CALF_KD = 0.55
+STAND_CALF_U = 0.16
+STAND_CALF_DU = 0.018
+STAND_GY_DEAD = 0.045
+STAND_WX_DEAD = 0.22
+STAND_YAW_KEEP = 0.20
+STAND_REF_N = 20
+
+
+class StandBalance:
+    """零指令站立：保留前后共模，左右相对站立偏置做慢纠偏。"""
+
+    def __init__(self) -> None:
+        self.gy = 0.0
+        self.wx = 0.0
+        self.gy_ref = 0.0
+        self.u = 0.0
+        self.n = 0
+        self.ready = False
+
+    def reset(self) -> None:
+        self.gy = 0.0
+        self.wx = 0.0
+        self.gy_ref = 0.0
+        self.u = 0.0
+        self.n = 0
+        self.ready = False
+
+    def apply(self, action: np.ndarray, gyro: np.ndarray, grav: np.ndarray) -> np.ndarray:
+        raw_gy = float(grav[1])
+        raw_wx = float(gyro[0])
+        if not self.ready:
+            if self.n == 0:
+                self.gy = raw_gy
+                self.wx = raw_wx
+                self.gy_ref = raw_gy
+            else:
+                self.gy_ref = 0.85 * self.gy_ref + 0.15 * raw_gy
+            self.n += 1
+            if self.n >= STAND_REF_N:
+                self.ready = True
+        self.gy = (1.0 - STAND_GY_TAU) * self.gy + STAND_GY_TAU * raw_gy
+        self.wx = (1.0 - STAND_WX_TAU) * self.wx + STAND_WX_TAU * raw_wx
+        err = self.gy - self.gy_ref
+        if abs(err) < STAND_GY_DEAD and abs(self.wx) < STAND_WX_DEAD:
+            want = 0.0
+        else:
+            # 相对站立偏置：左侧更低，或正在向左倒，右腿缩短、左腿伸长。
+            want = STAND_CALF_KP * err + STAND_CALF_KD * (-self.wx)
+            want = max(-STAND_CALF_U, min(STAND_CALF_U, want))
+        step = max(-STAND_CALF_DU, min(STAND_CALF_DU, want - self.u))
+        self.u += step
+        out = np.asarray(action, dtype=np.float64).copy()
+        out[0] *= STAND_YAW_KEEP
+        out[1] = 0.0
+        out[5] *= STAND_YAW_KEEP
+        out[6] = 0.0
+        hp = 0.5 * (out[2] + out[7])
+        out[2] = hp
+        out[7] = hp
+        calf = 0.5 * (out[3] + out[8])
+        out[3] = calf - self.u
+        out[8] = calf + self.u
+        out[12] = 0.0
+        out[13] = 0.0
+        return out
+
+
+# 18:25 日志：髋俯仰实测落后指令约 7 拍（140 ms），训练执行器延迟最多 3 拍。
+# 多出来的约 4 拍（80 ms）用俯仰角速度把投影重力向前推。左右超前预测没有降低误差。
+IMU_PITCH_LEAD_S = 0.08
+
+
+def propagate_gravity(grav: np.ndarray, gyro: np.ndarray, tau: float) -> np.ndarray:
+    """按 dg/dt = -ω×g 把投影重力推进 tau 秒。"""
+    g = np.asarray(grav, dtype=np.float64).reshape(3)
+    w = np.asarray(gyro, dtype=np.float64).reshape(3)
+    speed = float(np.linalg.norm(w))
+    if abs(float(tau)) < 1e-9 or speed < 1e-9:
+        out = g.copy()
+    else:
+        axis = w / speed
+        angle = -speed * float(tau)
+        c = math.cos(angle)
+        s = math.sin(angle)
+        out = g * c + np.cross(axis, g) * s + axis * float(np.dot(axis, g)) * (1.0 - c)
+    n = float(np.linalg.norm(out))
+    if n < 1e-9:
+        return np.array([0.0, 0.0, -1.0], dtype=np.float64)
+    return out / n
+
+
+def compensate_imu_delay(
+    gyro: np.ndarray,
+    grav: np.ndarray,
+    lead_s: float = IMU_PITCH_LEAD_S,
+) -> tuple[np.ndarray, np.ndarray]:
+    """补偿关节执行落后：只用俯仰角速度把重力向前推，角速度本身保持当前值。"""
+    gyro_out = np.asarray(gyro, dtype=np.float64).reshape(3).copy()
+    pitch_rate = np.array([0.0, float(gyro_out[1]), 0.0], dtype=np.float64)
+    return gyro_out, propagate_gravity(grav, pitch_rate, lead_s)
 
 
 def blend(a: dict[int, float], b: dict[int, float], u: float) -> dict[int, float]:
@@ -508,12 +653,20 @@ def self_test() -> int:
     obs = np.zeros(61, dtype=np.float64)
     obs[5] = -1.0
     act = policy.infer(obs)
+    bad_home = home_outside_limits()
+    if bad_home:
+        for line in bad_home:
+            say(line)
+        return 1
     home = home_motor_deg({})
+    zero = action_to_deg(np.zeros(14, dtype=np.float64), {})
     say("自检：策略已加载，HOME 电机角（度）：")
     for mid in range(1, 15):
         say(f"  {mid:2d}  {home[mid]:+7.2f}")
     say("零观测动作 " + " ".join(f"{v:+.3f}" for v in act))
-    ok = act.shape == (14,) and np.all(np.isfinite(act))
+    clip_err = max(abs(zero[mid] - home[mid]) for mid in range(1, 15))
+    say(f"零动作相对 HOME 最大偏差 {clip_err:.2f}°")
+    ok = act.shape == (14,) and np.all(np.isfinite(act)) and clip_err < 0.2
     say("自检通过" if ok else "自检失败")
     return 0 if ok else 1
 
@@ -554,7 +707,7 @@ def main() -> int:
     bus, _found = open_can()
     servos = HeadServos()
     pad = Gamepad()
-    say("关节已卸力。保护力矩 1.0 Nm。长按 Y 1 秒进入默认站姿。B 卸力。")
+    say("关节已卸力。保护力矩 4.0 Nm。长按 Y 1 秒进入默认站姿。B 卸力。")
 
     phase = "wait"
     y_since = 0.0

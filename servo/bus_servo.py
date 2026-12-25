@@ -186,31 +186,39 @@ class FtScsBus:
     def _read_status(self, expected_id: int) -> StatusPacket:
         deadline = time.monotonic() + self.timeout
         buf = bytearray()
-        while time.monotonic() < deadline:
-            chunk = self.ser.read(max(1, min(64, int(self.ser.in_waiting) or 1)))
-            if chunk:
-                buf.extend(chunk)
-            while len(buf) >= 2 and bytes(buf[:2]) != HEADER:
-                del buf[0]
-            if len(buf) < 4:
-                continue
-            length = buf[3]
-            total = length + 4
-            if length < 2 or total > 260:
-                del buf[0]
-                continue
-            if len(buf) < total:
-                continue
-            packet = bytes(buf[:total])
-            del buf[:total]
-            status = parse_status(packet)
-            if status.servo_id != expected_id:
-                continue
-            if status.error:
-                raise ServoProtocolError(
-                    f"servo {expected_id} returned error 0x{status.error:02x}"
-                )
-            return status
+        old_timeout = self.ser.timeout
+        try:
+            while True:
+                remain = deadline - time.monotonic()
+                if remain <= 0:
+                    break
+                self.ser.timeout = remain
+                chunk = self.ser.read(max(1, min(64, int(self.ser.in_waiting) or 1)))
+                if chunk:
+                    buf.extend(chunk)
+                while len(buf) >= 2 and bytes(buf[:2]) != HEADER:
+                    del buf[0]
+                if len(buf) < 4:
+                    continue
+                length = buf[3]
+                total = length + 4
+                if length < 2 or total > 260:
+                    del buf[0]
+                    continue
+                if len(buf) < total:
+                    continue
+                packet = bytes(buf[:total])
+                del buf[:total]
+                status = parse_status(packet)
+                if status.servo_id != expected_id:
+                    continue
+                if status.error:
+                    raise ServoProtocolError(
+                        f"servo {expected_id} returned error 0x{status.error:02x}"
+                    )
+                return status
+        finally:
+            self.ser.timeout = old_timeout
         raise ServoTimeout(f"timeout waiting for servo {expected_id}")
 
     def transact(
@@ -245,8 +253,10 @@ class FtScsBus:
             found.append(int(servo_id))
         return found
 
-    def read(self, servo_id: int, address: int, size: int) -> bytes:
-        response = self.transact(servo_id, INST_READ, bytes((address, size)))
+    def read(self, servo_id: int, address: int, size: int, flush: bool = True) -> bytes:
+        response = self.transact(
+            servo_id, INST_READ, bytes((address, size)), flush=flush
+        )
         assert response is not None
         if len(response.params) < size:
             raise ServoProtocolError(
@@ -274,11 +284,18 @@ class FtScsBus:
     def read_u8(self, servo_id: int, address: int) -> int:
         return self.read(servo_id, address, 1)[0]
 
-    def read_u16(self, servo_id: int, address: int) -> int:
-        return u16le(self.read(servo_id, address, 2))
+    def read_u16(self, servo_id: int, address: int, flush: bool = True) -> int:
+        return u16le(self.read(servo_id, address, 2, flush=flush))
 
-    def write_u8(self, servo_id: int, address: int, value: int, response: bool = False) -> None:
-        self.write(servo_id, address, bytes((value & 0xFF,)), response=response)
+    def write_u8(
+        self,
+        servo_id: int,
+        address: int,
+        value: int,
+        response: bool = False,
+        flush: bool = True,
+    ) -> None:
+        self.write(servo_id, address, bytes((value & 0xFF,)), response=response, flush=flush)
 
     def write_u16(
         self,

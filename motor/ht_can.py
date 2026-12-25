@@ -522,6 +522,9 @@ class MotorBus:
     def recover_if_stalled(self) -> bool:
         if not self.rx_stalled():
             return False
+        # 连续重绑救不回回包时停手，避免 USB 反复掉线把控制环拖死。
+        if self._recover_tries >= 2:
+            return False
         return self.recover_pcan()
 
     def __enter__(self) -> "MotorBus":
@@ -736,15 +739,20 @@ class MotorBus:
         self.command_pos_vel_tqe(motor, position_rad, velocity_rad_s, torque_max_nm)
 
     def collect(self, timeout: float = 0.05, include_errors: bool = False) -> List[CanFrame]:
+        """收回到期回包。收到帧后若总线空闲就返回，避免每拍把超时等满。"""
         frames: List[CanFrame] = []
         deadline = time.monotonic() + timeout
+        idle_s = 0.002
+        saw_frame = False
         while True:
             remain = deadline - time.monotonic()
             if remain <= 0:
                 break
-            frame = self.can.recv(timeout=remain)
+            wait = remain if not saw_frame else min(idle_s, remain)
+            frame = self.can.recv(timeout=wait)
             if frame is None:
-                continue
+                break
+            saw_frame = True
             if frame.error:
                 if include_errors:
                     frames.append(frame)
@@ -820,9 +828,33 @@ class MotorBus:
         self, motor_ids: Optional[Iterable[int]] = None, timeout: float = 0.03
     ) -> None:
         ids = list(motor_ids) if motor_ids is not None else list(self.motors)
+        t_req = time.monotonic()
         for mid in ids:
             self.read_status(mid)
-        self.collect(timeout)
+        deadline = t_req + timeout
+        idle_s = 0.002
+        seen: set[int] = set()
+        saw_frame = False
+        while True:
+            remain = deadline - time.monotonic()
+            if remain <= 0 or len(seen) >= len(ids):
+                break
+            wait = remain if not saw_frame else min(idle_s, remain)
+            frame = self.can.recv(timeout=wait)
+            if frame is None:
+                break
+            saw_frame = True
+            if frame.error:
+                continue
+            mid = motor_id_from_can_id(frame.arb_id)
+            motor = self.motors.get(mid)
+            if motor is not None:
+                try:
+                    motor.update_from_status(frame)
+                except (struct.error, IndexError, ValueError, TypeError):
+                    pass
+            if mid in ids and motor is not None and motor.state.t_pos >= t_req:
+                seen.add(mid)
 
 
 def format_state(motor: Motor) -> str:
