@@ -1,0 +1,117 @@
+{
+  "bundle": "cyberduck_leg_flat_velocity_2999",
+  "task": "CyberDuckLeg-Flat-Velocity",
+  "description": "CyberDuck_Leg 平地行走策略，actor 61 / critic 76 / 动作 14，动作尺度 0.5，目标步频约 2-4 Hz。",
+  "source_run": "logs/rsl_rl/cyberduck_leg_flat_velocity/2026-12-24_20-17-53_velocity",
+  "source_checkpoint": "model_2999.pt",
+  "iteration": 2999,
+  "checkpoint": "model.pt",
+  "sha256": "bcad98b559f4636d0a35b97e170274b93d4716188f7e6c8f8410286b89ebac52",
+  "contract": "cyberduck_leg_velocity_obs61_v1",
+  "interface": {
+    "actor_observation_dim": 61,
+    "critic_observation_dim": 76,
+    "action_dim": 14,
+    "action_layout": "14 position joints (mouth held)",
+    "action_scale_rad": 0.5,
+    "control_hz": 50,
+    "episode_length_s": 20.0
+  },
+  "deployment_obs": {
+    "actor_terms": [
+      "base_ang_vel(3)",
+      "projected_gravity(3)",
+      "joint_pos(14)",
+      "joint_vel(14)",
+      "last_action(14)",
+      "command(3)",
+      "head_command(4)",
+      "body_command(6)"
+    ],
+    "joint_order": [
+      "r_hip_yaw_joint",
+      "r_hip_roll_joint",
+      "r_hip_pitch_joint",
+      "r_calf_joint",
+      "r_ankle_joint",
+      "l_hip_yaw_joint",
+      "l_hip_roll_joint",
+      "l_hip_pitch_joint",
+      "l_calf_joint",
+      "l_ankle_joint",
+      "neck_pitch_joint",
+      "head_pitch_joint",
+      "head_yaw_joint",
+      "head_roll_joint"
+    ],
+    "hardware_provided": [
+      "IMU gyro/gravity",
+      "joint pos/vel",
+      "runtime last_action",
+      "body-frame vx/vy/wz command"
+    ],
+    "note": "joint_pos 相对 HOME；head_command 本任务为 0；推理前必须使用检查点内 actor obs_normalizer。"
+  },
+  "home_joint_pos": {
+    "r_hip_roll_joint": 0.0873,
+    "l_hip_roll_joint": -0.0873,
+    "r_hip_pitch_joint": 0.85,
+    "l_hip_pitch_joint": 0.85,
+    "r_calf_joint": -1.2,
+    "l_calf_joint": -1.2,
+    "r_ankle_joint": 0.35,
+    "l_ankle_joint": 0.35,
+    "neck_pitch_joint": -0.18,
+    "head_pitch_joint": -0.1
+  },
+  "command_ranges": {
+    "lin_vel_x": [-0.4, 0.4],
+    "lin_vel_y": [-0.3, 0.3],
+    "ang_vel_z": [-1.0, 1.0]
+  },
+  "training": {
+    "num_envs": 1024,
+    "seed": 0,
+    "max_iterations": 3000,
+    "selected_iteration": 2999,
+    "action_scale": 0.5,
+    "action_rate_l2": -0.4,
+    "gait_hz_target": [2.0, 4.0]
+  },
+  "evaluation": {
+    "independent_32env_seed0_vx030": {
+      "actual_vx_mean": 0.198,
+      "actual_vx_mae": 0.107,
+      "fall_rate": 0.0,
+      "collapse_rate": 0.0,
+      "step_hz_mean": 2.43,
+      "single_support": 0.947,
+      "file": "metrics/eval_vx030_stand_32env_seed0.json"
+    },
+    "independent_32env_seed0_stand": {
+      "actual_vx_mean": -0.006,
+      "fall_rate": 0.0,
+      "collapse_rate": 0.03125,
+      "file": "metrics/eval_vx030_stand_32env_seed0.json"
+    },
+    "play_1env_vx030": {
+      "actual_vx_mean": 0.194,
+      "step_hz_per_foot": [2.4, 2.4],
+      "file": "metrics/play_vx030_1env.json"
+    }
+  },
+  "status": {
+    "deployable_actor_dim": 61,
+    "sim_only": true,
+    "onnx": false,
+    "hardware_calibrated": false,
+    "velocity_tracking_closed": false
+  },
+  "warnings": [
+    "这是仿真 .pt 检查点，不是 ONNX，也未做实机标定。",
+    "固定 vx=0.30 时实际速度约 0.20 m/s，跟踪尚未跟上指令。",
+    "站立评估 32 环境中有 1 次根高低于 0.14 m。",
+    "不要与 0.25/1.0 动作尺度或坐站检查点混用。",
+    "执行器分组是仿真假设，不是已确认的实机电机清单。"
+  ]
+}

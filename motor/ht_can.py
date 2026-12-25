@@ -11,11 +11,14 @@
 
 from __future__ import annotations
 
+import os
 import select
 import socket
 import struct
+import subprocess
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence
 
 CAN_FRAME_FMT = "=IB3x8s"
@@ -427,11 +430,99 @@ class Motor:
 
 class MotorBus:
     def __init__(self, iface: str = "can0"):
+        self.iface = iface
         self.can = SocketCan(iface)
         self.motors: Dict[int, Motor] = {}
+        self._last_rx = -1
+        self._last_tx = -1
+        self._last_rx_t = time.monotonic()
+        self._recover_at = 0.0
+        self._recover_tries = 0
 
     def close(self) -> None:
         self.can.close()
+
+    def _counts(self) -> tuple[int, int]:
+        base = f"/sys/class/net/{self.iface}/statistics"
+        try:
+            rx = int(Path(base + "/rx_packets").read_text(encoding="utf-8"))
+            tx = int(Path(base + "/tx_packets").read_text(encoding="utf-8"))
+            return rx, tx
+        except OSError:
+            return -1, -1
+
+    def rx_stalled(self, min_tx: int = 36, stall_s: float = 0.35) -> bool:
+        rx, tx = self._counts()
+        now = time.monotonic()
+        if rx < 0:
+            return False
+        if rx != self._last_rx:
+            self._last_rx = rx
+            self._last_tx = tx
+            self._last_rx_t = now
+            self._recover_tries = 0
+            return False
+        return (tx - max(self._last_tx, 0)) >= min_tx and (now - self._last_rx_t) >= stall_s
+
+    def _pcan_usb_device(self) -> str:
+        link = Path(f"/sys/class/net/{self.iface}/device")
+        try:
+            resolved = link.resolve()
+        except OSError:
+            return ""
+        parent = resolved.parent
+        try:
+            vendor = (parent / "idVendor").read_text(encoding="utf-8").strip()
+        except OSError:
+            return ""
+        if vendor != "0c72":
+            return ""
+        return parent.name
+
+    def recover_pcan(self) -> bool:
+        """PCAN-USB 会偶发只发不收。重绑适配器后才能把停止帧重新送到电机。"""
+        now = time.monotonic()
+        if now < self._recover_at:
+            return False
+        self._recover_at = now + 2.0
+        self._recover_tries += 1
+        device = self._pcan_usb_device()
+        self.can.close()
+        if device:
+            try:
+                Path("/sys/bus/usb/drivers/usb/unbind").write_text(device, encoding="utf-8")
+                time.sleep(0.4)
+                Path("/sys/bus/usb/drivers/usb/bind").write_text(device, encoding="utf-8")
+            except OSError:
+                subprocess.run(
+                    ["sudo", "-n", "sh", "-c", f"echo {device} > /sys/bus/usb/drivers/usb/unbind"],
+                    check=False,
+                )
+                time.sleep(0.4)
+                subprocess.run(
+                    ["sudo", "-n", "sh", "-c", f"echo {device} > /sys/bus/usb/drivers/usb/bind"],
+                    check=False,
+                )
+        setup = Path(__file__).resolve().parent / "setup_can0.sh"
+        for _ in range(40):
+            if Path(f"/sys/class/net/{self.iface}").exists():
+                break
+            time.sleep(0.05)
+        try:
+            subprocess.run([str(setup), self.iface], check=False, stdout=subprocess.DEVNULL)
+        except OSError:
+            pass
+        time.sleep(0.2)
+        self.can = SocketCan(self.iface)
+        self._last_rx = -1
+        self._last_tx = -1
+        self._last_rx_t = time.monotonic()
+        return Path(f"/sys/class/net/{self.iface}").exists()
+
+    def recover_if_stalled(self) -> bool:
+        if not self.rx_stalled():
+            return False
+        return self.recover_pcan()
 
     def __enter__(self) -> "MotorBus":
         return self
@@ -450,7 +541,7 @@ class MotorBus:
         """新协议模式写在每帧 Byte0；这里发一帧无参数模式切换（停止/刹车）或空速度。"""
         mode = mode & 0xFF
         if mode in (MODE_STOP, 0x00):
-            self.send_cmd(motor_id, bytes([MODE_STOP, QUERY_STATUS]), reply=False)
+            self.send_cmd(motor_id, bytes([MODE_STOP, 0x00]), reply=False)
         elif mode == MODE_BRAKE:
             self.send_cmd(motor_id, bytes([MODE_BRAKE, QUERY_STATUS]), reply=False)
         elif mode in (MODE_VELOCITY, 0x0B):
@@ -480,7 +571,7 @@ class MotorBus:
 
     def disable(self, motor_id: int) -> None:
         """三相断开，卸力停转。连发几帧，避免仍停在位置保持。"""
-        frame = bytes([MODE_STOP, QUERY_STATUS])
+        frame = bytes([MODE_STOP, 0x00])
         for _ in range(3):
             self.send_cmd(motor_id, frame, reply=False)
 
@@ -506,20 +597,32 @@ class MotorBus:
         卸力路径不能依赖回包解析：坏帧/短帧/KeyboardInterrupt 都不能阻止 stop 帧发出。
         """
         ids = list(motor_ids) if motor_ids is not None else list(self.motors)
-        frame = bytes([MODE_STOP, QUERY_STATUS])
-        for _ in range(max(1, int(rounds))):
-            for mid in ids:
-                try:
-                    self.send_cmd(mid, frame, reply=False)
-                except BaseException:
-                    pass
-            time.sleep(0.03)
-        # 给发送队列时间把停止帧推上总线，避免 close() 把队尾丢掉。
-        time.sleep(0.08)
+        frame = bytes([MODE_STOP, 0x00])
+
+        def _blast() -> None:
+            for _ in range(max(1, int(rounds))):
+                for mid in ids:
+                    try:
+                        self.send_cmd(mid, frame, reply=False)
+                    except BaseException:
+                        pass
+                time.sleep(0.03)
+            time.sleep(0.08)
+
+        _blast()
         try:
-            return self.motors_not_stopped(ids)
+            left = self.motors_not_stopped(ids)
         except BaseException:
-            return ids
+            left = ids
+        # 适配器卡死时，停止帧到不了电机，关节会继续保持最后一次位置。
+        if left and self.rx_stalled(min_tx=12, stall_s=0.2):
+            self.recover_pcan()
+            _blast()
+            try:
+                left = self.motors_not_stopped(ids)
+            except BaseException:
+                left = ids
+        return left
 
     def set_torque_limit(self, motor_id: int, nm: float) -> None:
         """新协议力矩上限随控制帧下发；这里缓存，供后续位置/速度指令使用。"""

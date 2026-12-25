@@ -1,0 +1,23 @@
+{
+  "task": "CyberDuckLeg-Flat-Velocity",
+  "checkpoint": "logs/rsl_rl/cyberduck_leg_flat_velocity/2026-12-24_20-17-53_velocity/model_2999.pt",
+  "note": "1 env, play=True, fixed vx=0.30, 500 steps, seed unset; video gait_2_4hz_model2999_walk_arrow.mp4",
+  "command_vx_mean": 0.299,
+  "actual_vx_mean": 0.194,
+  "root_z_mean": 0.194,
+  "root_z_min": 0.189,
+  "root_z_max": 0.198,
+  "peak_foot_height_m": 0.0229,
+  "single_support": 0.956,
+  "both_air": 0.002,
+  "both_stance": 0.042,
+  "touchdowns_per_foot": [
+    24.0,
+    24.0
+  ],
+  "duration_s": 10.0,
+  "step_hz_per_foot": [
+    2.4,
+    2.4
+  ]
+}

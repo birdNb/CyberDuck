@@ -1,0 +1,50 @@
+{
+  "task": "CyberDuckLeg-Flat-Velocity",
+  "checkpoint": "logs/rsl_rl/cyberduck_leg_flat_velocity/2026-12-24_20-17-53_velocity/model_2999.pt",
+  "seed": 0,
+  "play": true,
+  "walk_vx030": {
+    "command_vx": 0.3,
+    "num_envs": 32,
+    "steps": 500,
+    "duration_s": 10.0,
+    "actual_vx_mean": 0.19794319570064545,
+    "actual_vx_mae": 0.10676717013120651,
+    "root_z_mean": 0.19447866082191467,
+    "root_z_min": 0.18558622896671295,
+    "tilt_deg_mean": 1.7328921556472778,
+    "tilt_deg_max": 8.92790412902832,
+    "fall_rate": 0.0,
+    "collapse_rate": 0.0,
+    "single_support": 0.9466874599456787,
+    "both_air": 0.0026875000912696123,
+    "both_stance": 0.05062500014901161,
+    "step_hz_per_foot_mean": [
+      2.4312500953674316,
+      2.4375
+    ],
+    "step_hz_mean": 2.4343748092651367
+  },
+  "stand_vx000": {
+    "command_vx": 0.0,
+    "num_envs": 32,
+    "steps": 500,
+    "duration_s": 10.0,
+    "actual_vx_mean": -0.006478563882410526,
+    "actual_vx_mae": 0.025634657591581345,
+    "root_z_mean": 0.19263508915901184,
+    "root_z_min": 0.1382262408733368,
+    "tilt_deg_mean": 1.4483671188354492,
+    "tilt_deg_max": 64.04179382324219,
+    "fall_rate": 0.0,
+    "collapse_rate": 0.03125,
+    "single_support": 0.03550004959106445,
+    "both_air": 0.004062499850988388,
+    "both_stance": 0.9604374766349792,
+    "step_hz_per_foot_mean": [
+      0.37812501192092896,
+      0.40625
+    ],
+    "step_hz_mean": 0.3921874761581421
+  }
+}
