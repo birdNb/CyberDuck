@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""足形态策略启动。键盘操作，50 Hz。
+"""足形态策略启动。手柄操作，50 Hz。
 
-上电卸力等待。按 S 用 3 秒进入 HOME 并保持。站稳后按空格启动策略；
-再按空格暂停并回到 HOME。策略运行中按 S 也回到 HOME。B 卸力。q 退出。
+上电卸力等待。长按 Y 1 秒，用 3 秒进入 HOME 并保持。
+站稳后按 RB 启动策略；再按 RB 暂停并回到 HOME。
+策略运行中左摇杆前后给 vx，范围 -0.20～0.20 m/s。B 卸力。Ctrl+C 退出。
 
-速度指令保持 0，用来看原地站位是否稳。保护力矩 4.0 Nm。
-1 号右踝、12 号颈俯仰符号为 -1。HOME 含已保存微调。
+保护力矩 4.0 Nm。1 号右踝、12 号颈俯仰符号为 -1。HOME 含已保存微调。
 
-用法（必须在终端里运行）：
+用法：
   sudo python3 sport_ctrl/locomotion/run_policy.py
 """
 from __future__ import annotations
@@ -40,6 +40,8 @@ from leg_gait import (  # noqa: E402
     JOINTS,
     MODEL_PT,
     STAND_VEL,
+    Y_HOLD_S,
+    Gamepad,
     HeadServos,
     Policy,
     StandBalance,
@@ -77,6 +79,8 @@ VOLT_PERIOD_S = 0.5
 STOP_FRAME = bytes([0x01, 0x00])
 IMU_LOCK = "/tmp/microduck-imu-i2c6.lock"
 I2C_RDWR = 0x0707
+VX_MAX = 0.20
+VX_STAND = 0.03
 
 
 class _I2cMsg(ctypes.Structure):
@@ -524,6 +528,7 @@ class GaitLog:
             "n",
             "stale",
             "volt",
+            "cmd_vx",
             "gyro_x",
             "gyro_y",
             "gyro_z",
@@ -573,6 +578,7 @@ class GaitLog:
         imu_live: bool = True,
         gyro_raw: np.ndarray | None = None,
         grav_raw: np.ndarray | None = None,
+        cmd_vx: float = 0.0,
     ) -> None:
         meas_deg = {mid: math.degrees(pos[mid]) for mid in CAN_IDS if mid in pos}
         meas_deg[13] = yaw
@@ -605,6 +611,7 @@ class GaitLog:
                 str(n_fresh),
                 " ".join(str(mid) for mid in stale),
                 "" if volts is None else f"{volts:.2f}",
+                f"{float(cmd_vx):.4f}",
                 *[f"{float(v):.5f}" for v in gyro],
                 *[f"{float(v):.5f}" for v in grav],
                 "1" if imu_live else "0",
@@ -686,10 +693,6 @@ def start_slew(meas: dict[int, float], home: dict[int, float]) -> dict[int, floa
 
 
 def main() -> int:
-    if not sys.stdin.isatty():
-        say("需要在终端里运行，才能用键盘 S / 空格 / B。")
-        return 2
-
     signal.signal(signal.SIGINT, on_stop)
     signal.signal(signal.SIGTERM, on_stop)
 
@@ -702,11 +705,12 @@ def main() -> int:
         return 2
     home = {mid: cmd_deg(val) for mid, val in home_motor_deg(offsets).items()}
     policy = Policy(MODEL_PT)
-    say("足形态策略启动。保护力矩 4.0 Nm。控制频率 50 Hz。速度指令为 0。")
+    say("足形态策略启动。保护力矩 4.0 Nm。控制频率 50 Hz。")
     say("零速站立：前后跟策略，左右相对站立偏置慢纠偏，髋滚转保持 HOME。")
     say("IMU 在推理前读取。俯仰按 80 ms 关节滞后做重力超前补偿。")
     say(f"策略速度上限 {GAIT_VEL:.1f} rad/s。髋滚转每拍最多 {ROLL_STEP_DEG:.1f}°，其余腿关节 {LEG_STEP_DEG:.1f}°。")
-    say("S 进入/回到 HOME，空格启动策略，再按空格暂停，B 卸力，q 退出。")
+    say(f"长按 Y {Y_HOLD_S:.0f} 秒进入/回到 HOME。站稳后按 RB 启动策略，再按 RB 暂停。")
+    say(f"策略中左摇杆前后给 vx，范围 {-VX_MAX:.2f}～{VX_MAX:.2f} m/s。B 卸力。Ctrl+C 退出。")
     say("HOME 电机目标角（度，已含微调；1 号、12 号已取反）：")
     for mid in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 11, 13, 14):
         say(f"  {mid:2d}  {home[mid]:+6.1f}")
@@ -737,20 +741,27 @@ def main() -> int:
             os.close(lock_fd)
         return 1
     servos = HeadServos()
+    pad = Gamepad()
+    if pad.fd < 0:
+        say("手柄未接入。插入后会自动连接 /dev/input/js0。")
     keys = None
-    try:
-        keys = Keys()
-    except Exception:
-        unload(bus, servos)
-        bus.close()
-        raise
+    if sys.stdin.isatty():
+        try:
+            keys = Keys()
+        except Exception:
+            keys = None
     gait_log = GaitLog()
     say(f"策略步态记录写入 {gait_log.path}")
-    say("已卸力。按 S 进入 HOME。")
+    say("已卸力。长按 Y 进入 HOME。")
 
     phase = "wait"
     slew_from: dict[int, float] = {}
     slew_t0 = 0.0
+    y_since = 0.0
+    y_fired = False
+    rb_prev = False
+    b_prev = False
+    cmd_vx = 0.0
     last_action = np.zeros(14, dtype=np.float64)
     stand_balance = StandBalance()
     pos: dict[int, float] = {}
@@ -804,10 +815,31 @@ def main() -> int:
                 phase = "wait"
                 last_action[:] = 0
                 stand_balance.reset()
-                say(f"关节反馈中断，缺 {stale or unseen}，已卸力。请检查电机供电和 CAN 后再按 S。")
+                say(f"关节反馈中断，缺 {stale or unseen}，已卸力。请检查电机供电和 CAN 后再长按 Y。")
             yaw, roll = servos.read()
             meas = measured_deg(pos, yaw, roll)
-            key = keys.poll()
+            pad.poll()
+            key = keys.poll() if keys is not None else ""
+            y = pad.y_held()
+            rb = pad.rb_held()
+            b = pad.b_held()
+            rb_rise = rb and not rb_prev
+            b_rise = b and not b_prev
+            rb_prev = rb
+            b_prev = b
+            y_fire = False
+            if y:
+                if y_since <= 0.0:
+                    y_since = now
+                elif not y_fired and now - y_since >= Y_HOLD_S:
+                    y_fired = True
+                    y_fire = True
+            else:
+                y_since = 0.0
+                y_fired = False
+            want_stand = y_fire or key == "stand"
+            want_toggle = rb_rise or key == "space"
+            want_unload = b_rise or key == "unload"
 
             if now >= next_volt:
                 next_volt = now + VOLT_PERIOD_S
@@ -820,13 +852,14 @@ def main() -> int:
             if key == "quit":
                 say("退出。")
                 break
-            if key == "unload":
+            if want_unload:
                 unload(bus, servos)
                 phase = "wait"
                 last_action[:] = 0
                 stand_balance.reset()
-                say("B：已卸力。再按 S 进入 HOME。")
-            elif key == "stand":
+                cmd_vx = 0.0
+                say("B：已卸力。再长按 Y 进入 HOME。")
+            elif want_stand:
                 if unseen or stale:
                     say(f"关节反馈不全，缺 {stale or unseen}，暂不进入 HOME。")
                 else:
@@ -835,13 +868,15 @@ def main() -> int:
                     phase = "slew"
                     last_action[:] = 0
                     stand_balance.reset()
-                    say("S：开始 3 秒进入 HOME。")
-            elif key == "space":
+                    cmd_vx = 0.0
+                    say("长按 Y：开始 3 秒进入 HOME。")
+            elif want_toggle:
                 if phase == "policy":
                     phase = "stand"
                     last_action[:] = 0
                     stand_balance.reset()
-                    say("空格：策略已暂停，回到 HOME 保持。")
+                    cmd_vx = 0.0
+                    say("RB：策略已暂停，回到 HOME 保持。")
                 elif phase == "stand":
                     ready, worst = home_ready(pos, home, yaw, roll, servos.ok)
                     if imu is None or not imu_ok or not imu_reader.live:
@@ -854,9 +889,12 @@ def main() -> int:
                         phase = "policy"
                         last_action[:] = 0
                         stand_balance.reset()
-                        say("空格：策略已启动。再按空格暂停，S 回到 HOME，B 卸力。")
+                        cmd_vx = pad.vx_stick(VX_MAX)
+                        say("RB：策略已启动。左摇杆前后给速度，再按 RB 暂停，B 卸力。")
                 else:
-                    say("先按 S 进入 HOME，站稳后再按空格启动策略。")
+                    say("先长按 Y 进入 HOME，站稳后再按 RB 启动策略。")
+
+            cmd_vx = pad.vx_stick(VX_MAX) if phase == "policy" else 0.0
 
             if phase == "wait":
                 hold_unloaded(bus, servos)
@@ -877,7 +915,7 @@ def main() -> int:
                 ready, worst = home_ready(pos, home, yaw, roll, servos.ok)
                 if ready:
                     phase = "stand"
-                    say(f"已进入 HOME，最大误差 {worst:.1f}°。按空格启动策略。")
+                    say(f"已进入 HOME，最大误差 {worst:.1f}°。按 RB 启动策略。")
             elif phase == "stand":
                 send_pose(bus, servos, home, STAND_VEL)
                 last_target = dict(home)
@@ -904,6 +942,7 @@ def main() -> int:
                     obs[6:20] = q
                     obs[20:34] = qd
                     obs[34:48] = last_action
+                    obs[48] = cmd_vx
                     try:
                         action = policy.infer(obs)
                     except Exception as exc:
@@ -913,7 +952,10 @@ def main() -> int:
                     if not np.all(np.isfinite(action)):
                         phase = "stand"
                         action = np.zeros(14)
-                    action = stand_balance.apply(action, gyro, grav)
+                    if abs(cmd_vx) < VX_STAND:
+                        action = stand_balance.apply(action, gyro, grav)
+                    else:
+                        stand_balance.reset()
                     target = {
                         mid: cmd_deg(val)
                         for mid, val in action_to_deg(action, offsets).items()
@@ -941,6 +983,7 @@ def main() -> int:
                         imu_reader.live,
                         gyro_raw,
                         grav_raw,
+                        cmd_vx,
                     )
 
             vel_prev = {mid: vel.get(mid, vel_prev.get(mid, 0.0)) for mid in CAN_IDS}
@@ -957,8 +1000,10 @@ def main() -> int:
                 say(
                     f"{phase}  n={len(CAN_IDS) - len(stale)}  {hz:.0f}Hz  {VOLT_ID}号 {vtxt}  "
                     f"grav {grav[0]:+.2f} {grav[1]:+.2f} {grav[2]:+.2f}  "
+                    f"vx {cmd_vx:+.2f}  "
                     f"HOME误差 {worst:.1f}°"
                     + ("  到位" if ready else "")
+                    + ("" if pad.fd >= 0 else "  手柄未接入")
                     + ("" if imu_ok and imu_reader.live else ("  IMU保持" if imu_ok else "  IMU无效"))
                     + (f"  缺{stale}" if stale else "")
                     + f"  跟随 {follow_id}号 {follow:.1f}°"
@@ -974,6 +1019,9 @@ def main() -> int:
     finally:
         if keys is not None:
             keys.close()
+        if pad.fd >= 0:
+            os.close(pad.fd)
+            pad.fd = -1
         unload(bus, servos)
         bus.close()
         if imu is not None and hasattr(imu, "close"):

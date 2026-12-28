@@ -247,6 +247,11 @@ class Gamepad:
         idx = 4 if self.xbox else 6
         return self.fd >= 0 and self.buttons[idx]
 
+    def rb_held(self) -> bool:
+        # Xbox RB 是 js 5。这只北通 RB 在 js 7。
+        idx = 5 if self.xbox else 7
+        return self.fd >= 0 and self.buttons[idx]
+
     def b_held(self) -> bool:
         return self.fd >= 0 and self.buttons[1]
 
@@ -258,6 +263,15 @@ class Gamepad:
         vy = vy_axis * MAX_VY
         wz = wz_axis * MAX_WZ
         return vx, vy, wz
+
+    def vx_stick(self, vmax: float = 0.20) -> float:
+        """左摇杆前后映射到 [-vmax, vmax]。死区外重新归一化，满杆到 vmax。"""
+        raw = -float(self.axis[1])
+        if abs(raw) < DEADZONE:
+            return 0.0
+        mag = (abs(raw) - DEADZONE) / max(1e-6, 1.0 - DEADZONE)
+        mag = max(0.0, min(1.0, mag))
+        return math.copysign(mag * float(vmax), raw)
 
 
 class HeadServos:
